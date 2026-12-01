@@ -1,6 +1,6 @@
 services:
   dsh-cloud-worker:
-    image: ${DSH_CLOUD_WORKER_IMAGE:-ghcr.io/wubuku/dsh-cloud-worker:latest}
+    image: ${DSH_CLOUD_WORKER_IMAGE:-dsh-cloud-worker:v0.1.0}
     build:
       context: .
       dockerfile: Dockerfile

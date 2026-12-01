@@ -4,3 +4,4 @@ node_modules/
 /runtime/
 /.env
 /.env.*
+/dist/

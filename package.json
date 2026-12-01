@@ -7,7 +7,9 @@
   "scripts": {
     "link:runtime": "node scripts/link-runtime.mjs",
     "start": "node src/index.mjs",
-    "test": "node --test src/test/*.test.mjs"
+    "test": "node --test src/test/*.test.mjs",
+    "verify:docker": "bash scripts/release.sh dev",
+    "release": "bash scripts/release.sh"
   },
   "engines": {
     "node": ">=22.19.0"

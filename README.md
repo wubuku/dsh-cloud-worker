@@ -20,7 +20,7 @@
 ```text
 ├── Dockerfile                     # 多阶段构建：从 vendor/deepseek-harness 打包最小运行时闭包
 ├── docker-compose.yml             # 带 read_only / 512m 限制的标准运行模板
-├── .github/workflows/ci-release.yml # CI 单测 + read_only 冒烟 + 打 tag 推送 GHCR 镜像
+├── scripts/release.sh             # 本地一键：单测 → 构建 → read_only 冒烟 → 推送/离线导出
 ├── docs/SPI-CONTRACT.md           # 控制面 ↔ Worker HTTP/NDJSON 协议规范
 ├── scripts/
 │   ├── runtime-closure.mjs        # 自动推导 @deepseek-ai/* 与第三方依赖闭包
@@ -66,14 +66,38 @@ docker run --rm --read-only \
   dsh-cloud-worker:dev
 ```
 
-### 3. 发布新版本镜像
+### 3. 本地一键验证与发布（零 CI 依赖）
 
-推送语义化版本 tag 即可由 GitHub Actions 自动跑通全套单测与 `read_only` 冒烟并推送至 `ghcr.io/wubuku/dsh-cloud-worker`：
+全部验证与发布均由本机 `scripts/release.sh` 完成，不依赖任何托管 CI：真实 DSH 内核单测 → `docker build` → `--read-only` 容器探活与 metrics 校验 → 可选推送任意镜像仓库或导出离线包。
 
 ```bash
-git tag v0.1.0
-git push origin v0.1.0
+# 最简：跑单测 + 构建 + read_only 冒烟，本地打标为 dsh-cloud-worker:v0.1.0
+bash scripts/release.sh v0.1.0
+
+# 推送到自选 Registry（阿里云 ACR / 火山引擎 CR / Harbor / Docker Hub 均可）
+IMAGE_REPO=registry.cn-hangzhou.aliyuncs.com/<namespace>/dsh-cloud-worker \
+  bash scripts/release.sh v0.1.0 --push
+
+# 推送 linux/amd64（在 Apple Silicon 本机交叉构建）
+IMAGE_PLATFORM=linux/amd64 \
+IMAGE_REPO=cr.cn-beijing.volces.com/<namespace>/dsh-cloud-worker \
+  bash scripts/release.sh v0.1.0 --push
+
+# 导出离线镜像包（dist/*.tar.gz + .sha256），目标服务器 docker load 即可
+IMAGE_PLATFORM=linux/amd64 bash scripts/release.sh v0.1.0 --export
+gzip -dc dist/dsh-cloud-worker-v0.1.0.tar.gz | docker load
 ```
+
+可用环境变量：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `IMAGE_REPO` | `dsh-cloud-worker` | 镜像仓库/标签前缀 |
+| `IMAGE_PLATFORM` | 本机架构 | 推送/导出时的目标平台，如 `linux/amd64` |
+| `SMOKE_PORT` | 随机空闲端口 | 冒烟容器的宿主机端口 |
+| `SMOKE_SECRET` | `local-smoke-secret` | 冒烟容器的 `WORKER_INTERNAL_SECRET` |
+
+`npm run verify:docker` 等价于 `bash scripts/release.sh dev`；`npm run release` 等价于不带版本参数的 `bash scripts/release.sh`。
 
 ## 升级上游 DeepSeek Harness 内核
 
