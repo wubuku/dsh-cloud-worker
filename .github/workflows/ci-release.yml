@@ -32,6 +32,10 @@ jobs:
         working-directory: vendor/deepseek-harness
         run: pnpm install --frozen-lockfile --ignore-scripts
 
+      - name: Compile Host library artifacts (`lib/`) for the runtime closure
+        working-directory: vendor/deepseek-harness
+        run: pnpm exec tsx scripts/compile-referenced-projects.ts host-libraries
+
       - name: Link runtime closure & run real DSH kernel tests
         run: |
           npm run link:runtime
@@ -40,7 +44,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      -       -       -       -  or read-only container smoke test
+      - name: Build read-only smoke image
         uses: docker/build-push-action@v6
         with:
           context: .

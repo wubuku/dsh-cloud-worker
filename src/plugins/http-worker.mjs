@@ -368,7 +368,12 @@ export class CloudHttpWorker {
           } else if (event.type === 'tool/call') {
             writeFrame({ type: 'tool_call', seq: event.seq, callId: event.data.callId, name: event.data.name, args: event.data.arguments })
           } else if (event.type === 'tool/result') {
-            writeFrame({ type: 'tool_result', seq: event.seq, callId: event.data.callId, isError: event.data.isError })
+            writeFrame({
+              type: 'tool_result',
+              seq: event.seq,
+              callId: event.data.message?.callId,
+              isError: event.data.message?.isError === true,
+            })
           } else if (event.type === 'turn/end') {
             turnEndReason = event.data?.reason?.kind ?? 'completed'
           }

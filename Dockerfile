@@ -18,6 +18,11 @@ RUN if [ ! -d vendor/deepseek-harness/node_modules ]; then \
       cd vendor/deepseek-harness && pnpm install --frozen-lockfile --ignore-scripts; \
     fi
 
+# Compile + bundle the Host library artifacts (`lib/`) that the Worker's
+# runtime closure resolves. Skips the Desktop and Client faces entirely.
+RUN cd vendor/deepseek-harness && \
+      pnpm exec tsx scripts/compile-referenced-projects.ts host-libraries
+
 RUN node scripts/stage-runtime.mjs /workspace/vendor/deepseek-harness /runtime
 
 # Stage 2: Minimal immutable read-only runtime image

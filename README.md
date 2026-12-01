@@ -42,6 +42,9 @@
 git submodule update --init --recursive
 (cd vendor/deepseek-harness && pnpm install --frozen-lockfile --ignore-scripts)
 
+# 编译上游 Host 库产物（lib/，测试与镜像构建均依赖）
+(cd vendor/deepseek-harness && pnpm exec tsx scripts/compile-referenced-projects.ts host-libraries)
+
 # 链接运行闭包并运行全套真实 DSH 内核测试
 npm run link:runtime
 npm test

@@ -1,13 +1,11 @@
 .git
 .github
-node_modules
+**/node_modules
+**/.git
 src/test
 docs
 *.md
 .DS_Store
 .env
 .env.*
-vendor/deepseek-harness/.git
 vendor/deepseek-harness/docs
-vendor/deepseek-harness/snapshots
-vendor/deepseek-harness/apps
