@@ -1,0 +1,30 @@
+services:
+  dsh-cloud-worker:
+    image: ${DSH_CLOUD_WORKER_IMAGE:-ghcr.io/wubuku/dsh-cloud-worker:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 512m
+    cpus: 1.0
+    ports:
+      - "${WORKER_PORT:-3100}:3100"
+    environment:
+      WORKER_PORT: "3100"
+      WORKER_ID: "${WORKER_ID:-dsh-cloud-worker-1}"
+      WORKER_INTERNAL_SECRET: "${WORKER_INTERNAL_SECRET:-change-me-in-production}"
+      PERSISTENCE_BASE_URL: "${PERSISTENCE_BASE_URL:-http://host.docker.internal:18080/internal/v1/persistence}"
+      LLM_PROXY_BASE_URL: "${LLM_PROXY_BASE_URL:-http://host.docker.internal:18080/internal/agent/llm}"
+      SKILLS_BASE_URL: "${SKILLS_BASE_URL:-http://host.docker.internal:18080/internal/agent}"
+      DEFAULT_LLM_PROVIDER: "${DEFAULT_LLM_PROVIDER:-cloud-proxy}"
+      DEFAULT_LLM_MODEL: "${DEFAULT_LLM_MODEL:-default}"
+      IDLE_EVICT_MS: "${IDLE_EVICT_MS:-60000}"
+      LEASE_RENEW_INTERVAL_MS: "${LEASE_RENEW_INTERVAL_MS:-3000}"
+      GRACEFUL_SHUTDOWN_MS: "${GRACEFUL_SHUTDOWN_MS:-25000}"
+    restart: unless-stopped

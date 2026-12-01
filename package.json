@@ -1,0 +1,20 @@
+{
+  "name": "@wubuku/dsh-cloud-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Standardized headless cloud Agent Worker powered by stripped DeepSeek Harness (zero dsh-base, read-only container image)",
+  "scripts": {
+    "link:runtime": "node scripts/link-runtime.mjs",
+    "start": "node src/index.mjs",
+    "test": "node --test src/test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "dsh": {
+    "profile": {
+      "bundles": []
+    }
+  }
+}

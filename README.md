@@ -1,0 +1,87 @@
+# dsh-cloud-worker
+
+标准化的无头云端 Agent Worker 运行时镜像，基于精简版 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 内核构建（零 `dsh-base`、零本地文件系统/Shell/PTY/SQLite），面向 SceneMill 及其他多租户后端控制面提供统一的容器化执行底座。
+
+## 核心特性
+
+- **极简只读容器**：基于 `node:22-alpine`，构建期通过 `scripts/stage-runtime.mjs` 自动推导并打包真实运行时闭包（~32 个包），支持 `--read-only` 根文件系统与 `512m` 内存上限。
+- **多租户强隔离与韧性**：
+  - 每次 Turn 强校验 `tenantId`（fail-closed）；跨租户复用 live handle 直接返回 `403 TENANT_MISMATCH`；
+  - 同会话并发保护（`409 SESSION_BUSY`）、1 MiB 请求体硬上限（`413 PAYLOAD_TOO_LARGE`）；
+  - 3s 租约心跳续租、失租自中止（`LEASE_LOST`）、远端协作取消（`cancelled_remotely`）、60s 空闲自动驱逐、25s `SIGTERM` 优雅排空。
+- **零私钥、零工具硬编码**：
+  - 所有 LLM 请求通过 `cloud-proxy`（兼容 `scenemill-proxy`）走控制面内部代理，容器内不保存任何上游 Provider Key；
+  - 业务工具按 Turn 动态从控制面 `/mcp` 发现与调用（附带当前 Turn 的短时委托 JWT）。
+- **原生云端只读 Skill 渐进式披露**：
+  - Turn 载荷仅注入轻量 `availableSkills` 摘要，模型按需通过 `load_skill` / `read_skill_resource` 向控制面拉取 `SKILL.md` 与白名单参考资料；Worker 零 Volume 挂载、零路径穿越风险。
+
+## 目录结构
+
+```text
+├── Dockerfile                     # 多阶段构建：从 vendor/deepseek-harness 打包最小运行时闭包
+├── docker-compose.yml             # 带 read_only / 512m 限制的标准运行模板
+├── .github/workflows/ci-release.yml # CI 单测 + read_only 冒烟 + 打 tag 推送 GHCR 镜像
+├── docs/SPI-CONTRACT.md           # 控制面 ↔ Worker HTTP/NDJSON 协议规范
+├── scripts/
+│   ├── runtime-closure.mjs        # 自动推导 @deepseek-ai/* 与第三方依赖闭包
+│   ├── link-runtime.mjs           # 本地开发/测试链接至 node_modules
+│   └── stage-runtime.mjs          # Docker 构建期闭包打包
+├── src/
+│   ├── index.mjs                  # 启动入口 startCloudWorker()
+│   ├── plugins/                   # http-worker / session-http / llm-adapters / tool-bridge / skill-bridge / budget-guard
+│   └── test/worker-smoke.test.mjs # 真实 DSH 内核全套集成测试
+└── vendor/deepseek-harness/       # 锁定具体 commit SHA 的上游 DSH git submodule
+```
+
+## 快速开始
+
+### 1. 本地运行测试
+
+```bash
+# 拉取锁定的上游 DSH submodule 并安装其依赖
+git submodule update --init --recursive
+(cd vendor/deepseek-harness && pnpm install --frozen-lockfile --ignore-scripts)
+
+# 链接运行闭包并运行全套真实 DSH 内核测试
+npm run link:runtime
+npm test
+```
+
+> 本地若已有现成的 `deepseek-harness` 检出目录，也可以不重复安装，直接通过环境变量指定：
+> `DSH_REPO_ROOT=/path/to/deepseek-harness npm run link:runtime && npm test`
+
+### 2. 构建并验证标准化 Docker 镜像
+
+```bash
+docker build -t dsh-cloud-worker:dev .
+
+docker run --rm --read-only \
+  --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+  --memory 512m \
+  -p 3100:3100 \
+  -e WORKER_INTERNAL_SECRET=dev-secret \
+  dsh-cloud-worker:dev
+```
+
+### 3. 发布新版本镜像
+
+推送语义化版本 tag 即可由 GitHub Actions 自动跑通全套单测与 `read_only` 冒烟并推送至 `ghcr.io/wubuku/dsh-cloud-worker`：
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+## 升级上游 DeepSeek Harness 内核
+
+```bash
+git -C vendor/deepseek-harness fetch origin
+git -C vendor/deepseek-harness checkout <target-commit-sha>
+(cd vendor/deepseek-harness && pnpm install --frozen-lockfile --ignore-scripts)
+npm run link:runtime
+npm test
+git add vendor/deepseek-harness
+git commit -m "chore(deps): bump deepseek-harness to <short-sha>"
+```
+
+详细控制面协议见 [docs/SPI-CONTRACT.md](./docs/SPI-CONTRACT.md)。
