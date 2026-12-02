@@ -78,6 +78,7 @@ export async function startCloudWorker(options = {}) {
     apply(c) {
       llmState = applyLlmAdapters(c, {
         proxyBaseUrl: options.llmProxyBaseUrl ?? process.env.LLM_PROXY_BASE_URL,
+        mcpToolPrefix: options.mcpToolPrefix ?? process.env.MCP_TOOL_PREFIX,
         // v0.1.1：LLM 代理同时携带 Worker 共享密钥，控制面无需再信任用户委托 JWT。
         internalSecret: options.internalSecret ?? process.env.WORKER_INTERNAL_SECRET ?? '',
         fetchImpl: options.fetchImpl,

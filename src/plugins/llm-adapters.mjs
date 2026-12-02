@@ -32,6 +32,17 @@ async function sleepAbortable(ms, signal) {
 }
 
 export class ScriptedDemoLlmAdapter extends LlmAdapter {
+  constructor(options = {}) {
+    super()
+    this.mcpToolPrefix = options.mcpToolPrefix
+      ?? process.env.MCP_TOOL_PREFIX
+      ?? 'scenemill'
+  }
+
+  publicToolName(toolName) {
+    return `mcp__${this.mcpToolPrefix}__${toolName}`
+  }
+
   providerInfo(provider) {
     return { id: provider, name: 'Cloud Worker Scripted Demo LLM (Offline)' }
   }
@@ -70,11 +81,7 @@ export class ScriptedDemoLlmAdapter extends LlmAdapter {
         const action = autoCutMatch[1]
         const episodeId = autoCutMatch[2].trim()
         const skillSlug = autoCutMatch[3] || 'episode-auto-cut-drama'
-        const toolName = action === 'workspace'
-          ? 'mcp__scenemill__scenemill_episode_auto_cut_workspace_get'
-          : action === 'compile'
-            ? 'mcp__scenemill__scenemill_episode_auto_cut_compile'
-            : 'mcp__scenemill__scenemill_episode_auto_cut_start'
+        const toolName = this.publicToolName(`scenemill_episode_auto_cut_${action === 'workspace' ? 'workspace_get' : action}`)
         const toolArgs = JSON.stringify(
           action === 'workspace'
             ? { episodeId }
@@ -135,7 +142,7 @@ export class ScriptedDemoLlmAdapter extends LlmAdapter {
       const wantsVideo = /生成视频|提交视频|video/i.test(lastUserText)
       const toolName = wantsVideo
         ? 'propose_video_generation'
-        : 'mcp__scenemill__scenemill_character_list'
+        : this.publicToolName('scenemill_character_list')
       const toolArgs = wantsVideo
         ? JSON.stringify({
             storyboardPanelId: 'panel-ep03-s01',
@@ -308,7 +315,7 @@ export const name = 'dsh-cloud-llm-adapters'
 
 export function apply(ctx, config = {}) {
   const turnCredentials = new Map()
-  const demo = new ScriptedDemoLlmAdapter()
+  const demo = new ScriptedDemoLlmAdapter({ mcpToolPrefix: config.mcpToolPrefix })
   const proxy = new OpenAiCompatibleProxyLlmAdapter({
     proxyBaseUrl: config.proxyBaseUrl || process.env.LLM_PROXY_BASE_URL || '',
     fetchImpl: config.fetchImpl,

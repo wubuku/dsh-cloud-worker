@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { ensureRuntimeLinks } from '../../scripts/link-runtime.mjs'
 import { startCloudWorker } from '../index.mjs'
+import { ScriptedDemoLlmAdapter } from '../plugins/llm-adapters.mjs'
 
 // Resolve `@deepseek-ai/*` from the closure the Worker actually imports
 // (uses DSH_REPO_ROOT env or ./vendor/deepseek-harness submodule).
@@ -502,28 +503,60 @@ test('read-only Skill progressive disclosure loads SKILL.md and reference resour
     assert.ok(unauthFrames.some((f) => f.type === 'tool_result' && f.isError === true))
     assert.equal(gateway.skillRequestsSeen.length, prevReqCount, 'unauthorized skill must never reach control plane')
 
-    // 5. Deterministic cloud-demo intent can drive the normative Auto-Cut MCP tool.
-    const autoCutTurn = await fetch(`${baseUrl}/internal/v1/turns`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Internal-Worker-Secret': auth },
-      body: JSON.stringify({
-        tenantId: 'tenant-1',
-        userId: 'user-1',
-        sessionId: 'sess-skill-1',
-        prompt: { text: '[autocut:compile:ep_autocut_e2e:episode-auto-cut-drama] 编译剪辑方案' },
-        availableSkills,
-        delegatedAuth: { mcpEndpoint: 'http://mock-cp.local/mcp', mcpToken: 'tok', allowedDomains: ['episode'] },
-      }),
-    })
-    assert.equal(autoCutTurn.status, 200)
-    const autoCutFrames = await readNdjson(autoCutTurn)
-    assert.ok(autoCutFrames.some(
-      (f) => f.type === 'tool_call'
-        && f.name === 'mcp__scenemill__scenemill_episode_auto_cut_compile',
-    ))
-    assert.ok(autoCutFrames.some((f) => f.type === 'tool_result' && f.isError === false))
-    assert.equal(gateway.mcpToolCallsSeen.at(-1)?.name, 'scenemill_episode_auto_cut_compile')
-    assert.equal(gateway.mcpToolCallsSeen.at(-1)?.arguments?.episodeId, 'ep_autocut_e2e')
+    // 5. Deterministic cloud-demo intents drive all normative Auto-Cut MCP tools.
+    const autoCutCases = [
+      { action: 'workspace', text: '[autocut:workspace:ep_autocut_e2e] 查看剪辑工作台' },
+      { action: 'compile', text: '[autocut:compile:ep_autocut_e2e:episode-auto-cut-drama] 编译剪辑方案' },
+      { action: 'start', text: '[autocut:start:ep_autocut_e2e:custom-skill] 启动智能剪辑' },
+    ]
+    for (const autoCutCase of autoCutCases) {
+      const publicAction = autoCutCase.action === 'workspace' ? 'workspace_get' : autoCutCase.action
+      const toolCallName = `mcp__scenemill__scenemill_episode_auto_cut_${publicAction}`
+      const turn = await fetch(`${baseUrl}/internal/v1/turns`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Internal-Worker-Secret': auth },
+        body: JSON.stringify({
+          tenantId: 'tenant-1',
+          userId: 'user-1',
+          sessionId: 'sess-skill-1',
+          prompt: { text: autoCutCase.text },
+          availableSkills,
+          delegatedAuth: { mcpEndpoint: 'http://mock-cp.local/mcp', mcpToken: 'tok', allowedDomains: ['episode'] },
+        }),
+      })
+      assert.equal(turn.status, 200)
+      const frames = await readNdjson(turn)
+      assert.ok(frames.some((f) => f.type === 'tool_call' && f.name === toolCallName))
+      assert.ok(frames.some((f) => f.type === 'tool_result' && f.isError === false))
+
+      const mcpCall = gateway.mcpToolCallsSeen.at(-1)
+      assert.equal(mcpCall?.name, `scenemill_episode_auto_cut_${publicAction}`)
+      assert.equal(mcpCall?.arguments?.episodeId, 'ep_autocut_e2e')
+      if (autoCutCase.action === 'workspace') {
+        assert.equal('idempotencyKey' in mcpCall.arguments, false)
+        assert.equal('skillSlug' in mcpCall.arguments, false)
+        assert.equal('executionMode' in mcpCall.arguments, false)
+      } else {
+        assert.ok(mcpCall.arguments.idempotencyKey.startsWith(`autocut-demo-${autoCutCase.action}-`))
+        assert.equal(
+          mcpCall.arguments.skillSlug,
+          autoCutCase.action === 'compile' ? 'episode-auto-cut-drama' : 'custom-skill',
+        )
+      }
+      if (autoCutCase.action === 'start') {
+        assert.equal(mcpCall.arguments.executionMode, 'DIRECT_RENDER')
+      }
+    }
+
+    const compileKeys = gateway.mcpToolCallsSeen
+      .map((call) => call.arguments?.idempotencyKey)
+      .filter((key) => key?.startsWith('autocut-demo-compile-'))
+    const startKeys = gateway.mcpToolCallsSeen
+      .map((call) => call.arguments?.idempotencyKey)
+      .filter((key) => key?.startsWith('autocut-demo-start-'))
+    assert.equal(compileKeys.length, 1)
+    assert.equal(startKeys.length, 1)
+    assert.notEqual(compileKeys[0], startKeys[0])
   } finally {
     await worker.drainAndClose()
     await ctx.fiber.dispose()
@@ -744,4 +777,12 @@ test('fail-closed tenant isolation, 409 SESSION_BUSY, 413 limit, lease-loss abor
     await worker.drainAndClose()
     await ctx.fiber.dispose()
   }
+})
+
+test('cloud-demo honors the configured public MCP tool prefix', () => {
+  const adapter = new ScriptedDemoLlmAdapter({ mcpToolPrefix: 'studio' })
+  assert.equal(
+    adapter.publicToolName('scenemill_episode_auto_cut_compile'),
+    'mcp__studio__scenemill_episode_auto_cut_compile',
+  )
 })
