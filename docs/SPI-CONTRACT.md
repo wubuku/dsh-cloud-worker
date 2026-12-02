@@ -1,6 +1,6 @@
 # dsh-cloud-worker Control-Plane SPI Contract (v1)
 
-本文档定义业务中立的后端控制面（如 SceneMill `api-server`、BOS 或其他多租户后端）与标准化 `dsh-cloud-worker` 容器之间的 HTTP/NDJSON 契约。
+本文档定义业务中立的后端控制面（如 Java/Spring Boot、BOS 或其他多租户后端）与标准化 `dsh-cloud-worker` 容器之间的 HTTP/NDJSON 契约。
 
 ---
 
@@ -92,4 +92,4 @@
 
 ### 2.4 业务工具执行（`delegatedAuth.mcpEndpoint`）
 
-- 标准 JSON-RPC 2.0 Streamable HTTP MCP：`tools/list` + `tools/call`，携带当前 Turn 的 `Authorization: Bearer <mcpToken>` 与 `X-Allowed-Domains` / `X-SceneMill-Allowed-Domains`。
+- 标准 JSON-RPC 2.0 Streamable HTTP MCP：`tools/list` + `tools/call`，携带当前 Turn 的 `Authorization: Bearer <mcpToken>` 与 `X-Allowed-Domains`。

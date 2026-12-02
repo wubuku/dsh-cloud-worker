@@ -1,6 +1,6 @@
 # dsh-cloud-worker
 
-标准化的无头云端 Agent Worker 运行时镜像，基于精简版 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 内核构建（零 `dsh-base`、零本地文件系统/Shell/PTY/SQLite），面向 SceneMill 及其他多租户后端控制面提供统一的容器化执行底座。
+标准化的无头云端 Agent Worker 运行时镜像，基于精简版 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 内核构建（零 `dsh-base`、零本地文件系统/Shell/PTY/SQLite），面向多租户后端控制面提供统一的容器化执行底座。
 
 ## 核心特性
 
@@ -10,7 +10,7 @@
   - 同会话并发保护（`409 SESSION_BUSY`）、1 MiB 请求体硬上限（`413 PAYLOAD_TOO_LARGE`）；
   - 3s 租约心跳续租、失租自中止（`LEASE_LOST`）、远端协作取消（`cancelled_remotely`）、60s 空闲自动驱逐、25s `SIGTERM` 优雅排空。
 - **零私钥、零工具硬编码**：
-  - 所有 LLM 请求通过 `cloud-proxy`（兼容 `scenemill-proxy`）走控制面内部代理，容器内不保存任何上游 Provider Key；
+  - 所有 LLM 请求通过 `cloud-proxy` 走控制面内部代理，容器内不保存任何上游 Provider Key；
   - 业务工具按 Turn 动态从控制面 `/mcp` 发现与调用（附带当前 Turn 的短时委托 JWT）。
 - **原生云端只读 Skill 渐进式披露**：
   - Turn 载荷仅注入轻量 `availableSkills` 摘要，模型按需通过 `load_skill` / `read_skill_resource` 向控制面拉取 `SKILL.md` 与白名单参考资料；Worker 零 Volume 挂载、零路径穿越风险。
@@ -34,6 +34,15 @@
 ```
 
 ## 快速开始
+
+### 0. 本地与控制面联调
+
+如果要把 Worker 连接到本机 Java 或其他语言控制面，请先阅读
+[本地开发与联调指南](./docs/LOCAL-DEVELOPMENT.md)。它覆盖：
+
+- Docker Worker + 非 Docker 控制面；
+- Node Worker + 非 Docker 控制面；
+- 回调地址、共享密钥、NDJSON 调试与常见故障。
 
 ### 1. 本地运行测试
 
