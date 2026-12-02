@@ -147,6 +147,7 @@ export class OpenAiCompatibleProxyLlmAdapter extends LlmAdapter {
     this.defaultBaseUrl = config.proxyBaseUrl || ''
     this.fetchImpl = config.fetchImpl ?? globalThis.fetch
     this.turnCredentials = config.turnCredentials
+    this.internalSecret = config.internalSecret ?? process.env.WORKER_INTERNAL_SECRET ?? ''
   }
 
   providerInfo(provider) {
@@ -192,6 +193,10 @@ export class OpenAiCompatibleProxyLlmAdapter extends LlmAdapter {
       headers: {
         'Content-Type': 'application/json',
         ...(creds?.llmToken ? { Authorization: `Bearer ${creds.llmToken}` } : {}),
+        // v0.1.1：与持久化回调同一套 Worker 共享密钥；控制面据此认证，不再依赖委托 JWT。
+        ...(this.internalSecret ? { 'X-Internal-Worker-Secret': this.internalSecret } : {}),
+        ...(creds?.tenantId ? { 'X-Tenant-Id': creds.tenantId } : {}),
+        ...(creds?.userId ? { 'X-User-Id': creds.userId } : {}),
       },
       body: JSON.stringify(body),
       signal: options.signal,
@@ -273,6 +278,7 @@ export function apply(ctx, config = {}) {
     proxyBaseUrl: config.proxyBaseUrl || process.env.LLM_PROXY_BASE_URL || '',
     fetchImpl: config.fetchImpl,
     turnCredentials,
+    internalSecret: config.internalSecret ?? process.env.WORKER_INTERNAL_SECRET ?? '',
   })
   ctx.llm.registerAdapter(['cloud-demo', 'scenemill-demo'], demo)
   ctx.llm.registerAdapter(['cloud-proxy', 'scenemill-proxy'], proxy)

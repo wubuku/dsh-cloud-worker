@@ -301,6 +301,9 @@ export class CloudHttpWorker {
           this.turnCredentials?.set(sessionId, {
             llmProxyUrl: payload.delegatedAuth.llmProxyUrl,
             llmToken: payload.delegatedAuth.llmToken,
+            // v0.1.1：LLM 代理需要显式租户/用户，控制面据此做租户一致性校验。
+            tenantId: payload.tenantId,
+            userId: payload.userId,
           })
         }
 

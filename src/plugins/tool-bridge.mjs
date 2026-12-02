@@ -159,7 +159,7 @@ async function discoverMcpTools(mcpEndpoint, mcpToken, allowedDomains, fetchImpl
   if (!mcpEndpoint) return []
   const headers = {
     'Content-Type': 'application/json',
-    Accept: 'application/json',
+    Accept: 'application/json, text/event-stream',
     Authorization: `Bearer ${mcpToken}`,
   }
   if (Array.isArray(allowedDomains) && allowedDomains.length > 0) {
@@ -191,7 +191,7 @@ async function callMcpTool(mcpEndpoint, mcpToken, toolName, args, signal, fetchI
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      Accept: 'application/json',
+      Accept: 'application/json, text/event-stream',
       Authorization: `Bearer ${mcpToken}`,
     },
     body: JSON.stringify({
