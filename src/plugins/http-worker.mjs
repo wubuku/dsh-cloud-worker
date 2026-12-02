@@ -65,6 +65,7 @@ export class CloudHttpWorker {
     this.maxBodyBytes = config.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES
     this.defaultProvider = config.defaultProvider ?? 'cloud-demo'
     this.defaultModel = config.defaultModel ?? 'cloud-scripted-v1'
+    this.defaultLlmProxyUrl = config.llmProxyBaseUrl ?? ''
     this.skillsBaseUrl = config.skillsBaseUrl ?? ''
     this.mcpToolPrefix = config.mcpToolPrefix ?? 'scenemill'
     this.persistence = config.persistence
@@ -297,11 +298,11 @@ export class CloudHttpWorker {
           ownerGeneration: payload.ownerGeneration,
           requestId: payload.requestId,
         })
-        if (payload.delegatedAuth?.llmProxyUrl) {
+        if (payload.delegatedAuth?.llmProxyUrl || this.defaultLlmProxyUrl) {
           this.turnCredentials?.set(sessionId, {
-            llmProxyUrl: payload.delegatedAuth.llmProxyUrl,
-            llmToken: payload.delegatedAuth.llmToken,
-            // v0.1.1：LLM 代理需要显式租户/用户，控制面据此做租户一致性校验。
+            llmProxyUrl: payload.delegatedAuth?.llmProxyUrl || this.defaultLlmProxyUrl,
+            llmToken: payload.delegatedAuth?.llmToken,
+            // v0.1.2：仅配置 LLM_PROXY_BASE_URL 时也必须携带租户/用户头。
             tenantId: payload.tenantId,
             userId: payload.userId,
           })

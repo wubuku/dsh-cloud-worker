@@ -11,6 +11,8 @@ function createInMemoryControlPlaneGateway(options = {}) {
   const leaseTtlMs = options.leaseTtlMs ?? 30_000
   const sessions = new Map()
   const mcpAuthTokensSeen = []
+  const mcpToolCallsSeen = []
+  const llmProxyHeadersSeen = []
   const skillRequestsSeen = []
   let renewCalls = 0
   let releaseFailureStatus = undefined
@@ -32,7 +34,7 @@ function createInMemoryControlPlaneGateway(options = {}) {
     const body = init.body ? JSON.parse(init.body) : undefined
 
     // Read-only Skill progressive-disclosure internal endpoints
-    const skillMatch = u.pathname.match(/^\/internal\/agent\/sessions\/([^/]+)\/skills\/([^/]+)(\/resource)?$/)
+    const skillMatch = u.pathname.match(/^\/internal\/agent\/dsh\/sessions\/([^/]+)\/skills\/([^/]+)(\/resource)?$/)
     if (skillMatch && init.method === 'POST') {
       const slug = decodeURIComponent(skillMatch[2])
       const isResource = Boolean(skillMatch[3])
@@ -59,6 +61,7 @@ function createInMemoryControlPlaneGateway(options = {}) {
 
     // Mock Internal LLM Proxy (/internal/agent/llm/v1/chat/completions)
     if (u.pathname === '/internal/agent/llm/v1/chat/completions') {
+      llmProxyHeadersSeen.push({ ...init.headers })
       const auth = init.headers?.Authorization || ''
       if (!auth.startsWith('Bearer ')) {
         return jsonResponse(401, { error: 'missing delegated token' })
@@ -94,9 +97,48 @@ function createInMemoryControlPlaneGateway(options = {}) {
                 },
                 annotations: { readOnlyHint: true },
               },
+              {
+                name: 'episode_auto_cut_workspace_get',
+                description: 'Read the Auto-Cut workspace for one episode',
+                inputSchema: {
+                  type: 'object',
+                  required: ['episodeId'],
+                  properties: { episodeId: { type: 'string' } },
+                },
+              },
+              {
+                name: 'episode_auto_cut_compile',
+                description: 'Compile an Auto-Cut EDL for review',
+                inputSchema: {
+                  type: 'object',
+                  required: ['episodeId', 'idempotencyKey'],
+                  properties: {
+                    episodeId: { type: 'string' },
+                    idempotencyKey: { type: 'string' },
+                    skillSlug: { type: 'string' },
+                  },
+                },
+              },
+              {
+                name: 'episode_auto_cut_start',
+                description: 'Start Auto-Cut rendering',
+                inputSchema: {
+                  type: 'object',
+                  required: ['episodeId', 'idempotencyKey'],
+                  properties: {
+                    episodeId: { type: 'string' },
+                    idempotencyKey: { type: 'string' },
+                    skillSlug: { type: 'string' },
+                    executionMode: { type: 'string' },
+                  },
+                },
+              },
             ],
           },
         })
+      }
+      if (body.method === 'tools/call') {
+        mcpToolCallsSeen.push({ name: body.params?.name, arguments: body.params?.arguments })
       }
       if (body.method === 'tools/call' && body.params?.name === 'character_list') {
         return jsonResponse(200, {
@@ -108,6 +150,19 @@ function createInMemoryControlPlaneGateway(options = {}) {
               { id: 'char-01', name: '林小婉', hasReferenceImage: true },
               { id: 'char-02', name: '陈默', hasReferenceImage: false },
             ],
+          },
+        })
+      }
+      if (body.method === 'tools/call'
+          && ['episode_auto_cut_workspace_get', 'episode_auto_cut_compile', 'episode_auto_cut_start']
+            .includes(body.params?.name)) {
+        return jsonResponse(200, {
+          jsonrpc: '2.0',
+          id: body.id,
+          result: {
+            ok: true,
+            tool: body.params.name,
+            episodeId: body.params.arguments?.episodeId,
           },
         })
       }
@@ -223,6 +278,8 @@ function createInMemoryControlPlaneGateway(options = {}) {
     sessions,
     mockFetch,
     mcpAuthTokensSeen,
+    mcpToolCallsSeen,
+    llmProxyHeadersSeen,
     skillRequestsSeen,
     getRenewCalls: () => renewCalls,
     failNextRelease: (status) => { releaseFailureStatus = status },
@@ -258,6 +315,7 @@ test('stripped headless DSH worker executes MCP tool call, Tier 2 proposal, cold
     internalSecret: auth,
     idleEvictMs: 120,
     persistenceBaseUrl: 'http://mock-cp.local/internal/v1/persistence',
+    llmProxyBaseUrl: 'http://mock-cp.local/internal/agent/llm',
     fetchImpl: gateway.mockFetch,
   })
 
@@ -350,7 +408,7 @@ test('read-only Skill progressive disclosure loads SKILL.md and reference resour
     internalSecret: auth,
     idleEvictMs: 500,
     persistenceBaseUrl: 'http://mock-cp.local/internal/v1/persistence',
-    skillsBaseUrl: 'http://mock-cp.local/internal/agent',
+    skillsBaseUrl: 'http://mock-cp.local/internal/agent/dsh',
     fetchImpl: gateway.mockFetch,
   })
 
@@ -439,6 +497,28 @@ test('read-only Skill progressive disclosure loads SKILL.md and reference resour
     const unauthFrames = await readNdjson(unauthTurn)
     assert.ok(unauthFrames.some((f) => f.type === 'tool_result' && f.isError === true))
     assert.equal(gateway.skillRequestsSeen.length, prevReqCount, 'unauthorized skill must never reach control plane')
+
+    // 5. Deterministic cloud-demo intent can drive the normative Auto-Cut MCP tool.
+    const autoCutTurn = await fetch(`${baseUrl}/internal/v1/turns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Internal-Worker-Secret': auth },
+      body: JSON.stringify({
+        tenantId: 'tenant-1',
+        userId: 'user-1',
+        sessionId: 'sess-skill-1',
+        prompt: { text: '[autocut:compile:ep_autocut_e2e:episode-auto-cut-drama] 编译剪辑方案' },
+        availableSkills,
+        delegatedAuth: { mcpEndpoint: 'http://mock-cp.local/mcp', mcpToken: 'tok', allowedDomains: ['episode'] },
+      }),
+    })
+    assert.equal(autoCutTurn.status, 200)
+    const autoCutFrames = await readNdjson(autoCutTurn)
+    assert.ok(autoCutFrames.some(
+      (f) => f.type === 'tool_call' && f.name === 'mcp__scenemill__episode_auto_cut_compile',
+    ))
+    assert.ok(autoCutFrames.some((f) => f.type === 'tool_result' && f.isError === false))
+    assert.equal(gateway.mcpToolCallsSeen.at(-1)?.name, 'episode_auto_cut_compile')
+    assert.equal(gateway.mcpToolCallsSeen.at(-1)?.arguments?.episodeId, 'ep_autocut_e2e')
   } finally {
     await worker.drainAndClose()
     await ctx.fiber.dispose()
@@ -533,6 +613,7 @@ test('fail-closed tenant isolation, 409 SESSION_BUSY, 413 limit, lease-loss abor
     maxBodyBytes: 2048,
     gracefulShutdownMs: 2000,
     persistenceBaseUrl: 'http://mock-cp.local/internal/v1/persistence',
+    llmProxyBaseUrl: 'http://mock-cp.local/internal/agent/llm',
     fetchImpl: gateway.mockFetch,
   })
 
@@ -638,7 +719,6 @@ test('fail-closed tenant isolation, 409 SESSION_BUSY, 413 limit, lease-loss abor
           mcpEndpoint: 'http://mock-cp.local/mcp',
           mcpToken: 'tok',
           allowedDomains: ['character'],
-          llmProxyUrl: 'http://mock-cp.local/internal/agent/llm',
           llmToken: 'delegated-llm-token',
         },
       }),
@@ -646,7 +726,9 @@ test('fail-closed tenant isolation, 409 SESSION_BUSY, 413 limit, lease-loss abor
     assert.equal(proxyRes.status, 200)
     const proxyFrames = await readNdjson(proxyRes)
     const combinedText = proxyFrames.filter((f) => f.type === 'text_delta').map((f) => f.delta).join('')
-    assert.ok(combinedText.includes('代理流式响应'))
+    assert.ok(combinedText.includes('代理流式响应'), JSON.stringify(proxyFrames))
+    assert.equal(gateway.llmProxyHeadersSeen.at(-1)?.['X-Tenant-Id'], 'tenant-A')
+    assert.equal(gateway.llmProxyHeadersSeen.at(-1)?.['X-User-Id'], 'user-1')
 
     // Prometheus metrics
     const metricsRes = await fetch(`${baseUrl}/internal/v1/metrics`)

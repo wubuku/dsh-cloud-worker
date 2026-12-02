@@ -94,6 +94,7 @@ export async function startCloudWorker(options = {}) {
     maxBodyBytes: options.maxBodyBytes ?? Number(process.env.MAX_BODY_BYTES ?? 1_048_576),
     defaultProvider: options.defaultProvider ?? process.env.DEFAULT_LLM_PROVIDER ?? 'cloud-demo',
     defaultModel: options.defaultModel ?? process.env.DEFAULT_LLM_MODEL ?? 'cloud-scripted-v1',
+    llmProxyBaseUrl: options.llmProxyBaseUrl ?? process.env.LLM_PROXY_BASE_URL ?? '',
     skillsBaseUrl: options.skillsBaseUrl ?? process.env.SKILLS_BASE_URL,
     mcpToolPrefix: options.mcpToolPrefix ?? process.env.MCP_TOOL_PREFIX ?? 'scenemill',
     persistence,

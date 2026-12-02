@@ -112,3 +112,7 @@ git commit -m "chore(deps): bump deepseek-harness to <short-sha>"
 ```
 
 详细控制面协议见 [docs/SPI-CONTRACT.md](./docs/SPI-CONTRACT.md)。
+
+离线 `cloud-demo` 的确定性测试入口（Skill 渐进披露、Auto-Cut MCP 调度与
+`LLM_PROXY_BASE_URL` 凭据行为）见
+[docs/cloud-demo-test-hooks.md](./docs/cloud-demo-test-hooks.md)。

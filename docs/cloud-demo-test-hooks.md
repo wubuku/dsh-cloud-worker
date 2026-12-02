@@ -1,0 +1,36 @@
+# `cloud-demo` deterministic test hooks
+
+`cloud-demo` is an offline adapter used for protocol and acceptance tests. It
+never calls a provider. Production turns continue to use `cloud-proxy`.
+
+## Auto-Cut MCP dispatch
+
+The adapter recognizes this tag in the last user message:
+
+```text
+[autocut:<workspace|compile|start>:<episodeId>[:<skillSlug>]]
+```
+
+It emits one normative MCP tool call:
+
+| action | MCP tool |
+|---|---|
+| `workspace` | `episode_auto_cut_workspace_get` |
+| `compile` | `episode_auto_cut_compile` |
+| `start` | `episode_auto_cut_start` |
+
+`compile` and `start` include a generated `idempotencyKey`; the default
+`skillSlug` is `episode-auto-cut-drama`. `start` requests `DIRECT_RENDER`.
+
+## Read-only Skill dispatch
+
+- `[skill:<slug>]` → `load_skill`
+- `[skill-resource:<slug>:<relativePath>]` → `read_skill_resource`
+
+Both tools are authorized only from `availableSkills` in the current Turn.
+
+## v0.1.2 credential behavior
+
+When only `LLM_PROXY_BASE_URL` is configured, `cloud-proxy` now receives
+turn-scoped `X-Tenant-Id` / `X-User-Id` credentials just like the per-turn
+`delegatedAuth.llmProxyUrl` path.

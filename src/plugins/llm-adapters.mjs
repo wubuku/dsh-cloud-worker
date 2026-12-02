@@ -63,6 +63,41 @@ export class ScriptedDemoLlmAdapter extends LlmAdapter {
 
     // Deterministic read-only Skill progressive-disclosure hooks for offline tests
     if (!hasToolResult) {
+      const autoCutMatch = lastUserText.match(
+        /\[autocut:(workspace|compile|start):([^:\]]+)(?::([a-z0-9-]+))?\]/,
+      )
+      if (autoCutMatch) {
+        const action = autoCutMatch[1]
+        const episodeId = autoCutMatch[2].trim()
+        const skillSlug = autoCutMatch[3] || 'episode-auto-cut-drama'
+        const toolName = action === 'workspace'
+          ? 'mcp__scenemill__episode_auto_cut_workspace_get'
+          : action === 'compile'
+            ? 'mcp__scenemill__episode_auto_cut_compile'
+            : 'mcp__scenemill__episode_auto_cut_start'
+        const toolArgs = JSON.stringify(
+          action === 'workspace'
+            ? { episodeId }
+            : {
+                episodeId,
+                idempotencyKey: `autocut-demo-${action}-${randomUUID().slice(0, 8)}`,
+                skillSlug,
+                ...(action === 'start' ? { executionMode: 'DIRECT_RENDER' } : {}),
+              },
+        )
+        const callId = `call_${randomUUID().slice(0, 8)}`
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index: 0, id: callId, name: toolName, argumentsDelta: toolArgs }
+        yield {
+          type: 'block-end',
+          index: 0,
+          block: { type: 'tool-call', id: callId, name: toolName, arguments: toolArgs },
+        }
+        yield { type: 'usage', usage: { inputTokens: 360, outputTokens: 52, totalTokens: 412 } }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        return
+      }
+
       const skillResMatch = lastUserText.match(/\[skill-resource:([a-z0-9-]+):([^\]]+)\]/)
       if (skillResMatch) {
         const callId = `call_${randomUUID().slice(0, 8)}`
