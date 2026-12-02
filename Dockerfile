@@ -11,7 +11,6 @@ RUN corepack enable
 COPY vendor/deepseek-harness ./vendor/deepseek-harness
 COPY package.json ./
 COPY scripts ./scripts
-COPY src ./src
 
 # Install dependencies if vendor/deepseek-harness/node_modules was not pre-populated
 RUN if [ ! -d vendor/deepseek-harness/node_modules ]; then \
@@ -22,6 +21,9 @@ RUN if [ ! -d vendor/deepseek-harness/node_modules ]; then \
 # runtime closure resolves. Skips the Desktop and Client faces entirely.
 RUN cd vendor/deepseek-harness && \
       pnpm exec tsx scripts/compile-referenced-projects.ts host-libraries
+
+# Source changes must not invalidate the expensive upstream dependency layer.
+COPY src ./src
 
 RUN node scripts/stage-runtime.mjs /workspace/vendor/deepseek-harness /runtime
 

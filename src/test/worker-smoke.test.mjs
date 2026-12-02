@@ -89,7 +89,7 @@ function createInMemoryControlPlaneGateway(options = {}) {
           result: {
             tools: [
               {
-                name: 'character_list',
+                name: 'scenemill_character_list',
                 description: 'List characters and reference image coverage for a project',
                 inputSchema: {
                   type: 'object',
@@ -98,7 +98,7 @@ function createInMemoryControlPlaneGateway(options = {}) {
                 annotations: { readOnlyHint: true },
               },
               {
-                name: 'episode_auto_cut_workspace_get',
+                name: 'scenemill_episode_auto_cut_workspace_get',
                 description: 'Read the Auto-Cut workspace for one episode',
                 inputSchema: {
                   type: 'object',
@@ -107,7 +107,7 @@ function createInMemoryControlPlaneGateway(options = {}) {
                 },
               },
               {
-                name: 'episode_auto_cut_compile',
+                name: 'scenemill_episode_auto_cut_compile',
                 description: 'Compile an Auto-Cut EDL for review',
                 inputSchema: {
                   type: 'object',
@@ -120,7 +120,7 @@ function createInMemoryControlPlaneGateway(options = {}) {
                 },
               },
               {
-                name: 'episode_auto_cut_start',
+                name: 'scenemill_episode_auto_cut_start',
                 description: 'Start Auto-Cut rendering',
                 inputSchema: {
                   type: 'object',
@@ -140,7 +140,7 @@ function createInMemoryControlPlaneGateway(options = {}) {
       if (body.method === 'tools/call') {
         mcpToolCallsSeen.push({ name: body.params?.name, arguments: body.params?.arguments })
       }
-      if (body.method === 'tools/call' && body.params?.name === 'character_list') {
+      if (body.method === 'tools/call' && body.params?.name === 'scenemill_character_list') {
         return jsonResponse(200, {
           jsonrpc: '2.0',
           id: body.id,
@@ -154,7 +154,9 @@ function createInMemoryControlPlaneGateway(options = {}) {
         })
       }
       if (body.method === 'tools/call'
-          && ['episode_auto_cut_workspace_get', 'episode_auto_cut_compile', 'episode_auto_cut_start']
+          && ['scenemill_episode_auto_cut_workspace_get',
+              'scenemill_episode_auto_cut_compile',
+              'scenemill_episode_auto_cut_start']
             .includes(body.params?.name)) {
         return jsonResponse(200, {
           jsonrpc: '2.0',
@@ -340,7 +342,9 @@ test('stripped headless DSH worker executes MCP tool call, Tier 2 proposal, cold
     })
     assert.equal(turn1Res.status, 200)
     const frames1 = await readNdjson(turn1Res)
-    assert.ok(frames1.some((f) => f.type === 'tool_call' && f.name === 'mcp__scenemill__character_list'))
+    assert.ok(frames1.some(
+      (f) => f.type === 'tool_call' && f.name === 'mcp__scenemill__scenemill_character_list',
+    ))
     assert.ok(frames1.some((f) => f.type === 'text_delta'))
     const end1 = frames1.find((f) => f.type === 'turn_ended')
     assert.ok(end1 && end1.lastDurableSeq >= 0)
@@ -514,10 +518,11 @@ test('read-only Skill progressive disclosure loads SKILL.md and reference resour
     assert.equal(autoCutTurn.status, 200)
     const autoCutFrames = await readNdjson(autoCutTurn)
     assert.ok(autoCutFrames.some(
-      (f) => f.type === 'tool_call' && f.name === 'mcp__scenemill__episode_auto_cut_compile',
+      (f) => f.type === 'tool_call'
+        && f.name === 'mcp__scenemill__scenemill_episode_auto_cut_compile',
     ))
     assert.ok(autoCutFrames.some((f) => f.type === 'tool_result' && f.isError === false))
-    assert.equal(gateway.mcpToolCallsSeen.at(-1)?.name, 'episode_auto_cut_compile')
+    assert.equal(gateway.mcpToolCallsSeen.at(-1)?.name, 'scenemill_episode_auto_cut_compile')
     assert.equal(gateway.mcpToolCallsSeen.at(-1)?.arguments?.episodeId, 'ep_autocut_e2e')
   } finally {
     await worker.drainAndClose()

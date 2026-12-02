@@ -15,9 +15,9 @@ It emits one normative MCP tool call:
 
 | action | MCP tool |
 |---|---|
-| `workspace` | `episode_auto_cut_workspace_get` |
-| `compile` | `episode_auto_cut_compile` |
-| `start` | `episode_auto_cut_start` |
+| `workspace` | `mcp__scenemill__scenemill_episode_auto_cut_workspace_get` |
+| `compile` | `mcp__scenemill__scenemill_episode_auto_cut_compile` |
+| `start` | `mcp__scenemill__scenemill_episode_auto_cut_start` |
 
 `compile` and `start` include a generated `idempotencyKey`; the default
 `skillSlug` is `episode-auto-cut-drama`. `start` requests `DIRECT_RENDER`.

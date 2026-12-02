@@ -71,10 +71,10 @@ export class ScriptedDemoLlmAdapter extends LlmAdapter {
         const episodeId = autoCutMatch[2].trim()
         const skillSlug = autoCutMatch[3] || 'episode-auto-cut-drama'
         const toolName = action === 'workspace'
-          ? 'mcp__scenemill__episode_auto_cut_workspace_get'
+          ? 'mcp__scenemill__scenemill_episode_auto_cut_workspace_get'
           : action === 'compile'
-            ? 'mcp__scenemill__episode_auto_cut_compile'
-            : 'mcp__scenemill__episode_auto_cut_start'
+            ? 'mcp__scenemill__scenemill_episode_auto_cut_compile'
+            : 'mcp__scenemill__scenemill_episode_auto_cut_start'
         const toolArgs = JSON.stringify(
           action === 'workspace'
             ? { episodeId }
@@ -135,7 +135,7 @@ export class ScriptedDemoLlmAdapter extends LlmAdapter {
       const wantsVideo = /生成视频|提交视频|video/i.test(lastUserText)
       const toolName = wantsVideo
         ? 'propose_video_generation'
-        : 'mcp__scenemill__character_list'
+        : 'mcp__scenemill__scenemill_character_list'
       const toolArgs = wantsVideo
         ? JSON.stringify({
             storyboardPanelId: 'panel-ep03-s01',
