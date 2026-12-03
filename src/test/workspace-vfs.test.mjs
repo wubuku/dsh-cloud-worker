@@ -61,6 +61,10 @@ test('workspace plugin sends structured VFS calls and hides write tools in read-
     () => agentCtx.registered.get('vfs_read').execute({ path: '/context/a.md' }, {}),
     /Invalid \/workspace path/,
   )
+  await assert.rejects(
+    () => agentCtx.registered.get('vfs_grep').execute({ query: 'x', path: '/workspace/../secret' }, {}),
+    /Invalid \/workspace path/,
+  )
   dispose()
   assert.equal(agentCtx.registered.size, 0)
 })

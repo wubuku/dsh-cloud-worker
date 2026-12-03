@@ -67,6 +67,9 @@ export function registerWorkspaceVfsTools(agentCtx, options) {
         for (const key of pathArgs) {
           if (!isSafeVfsPath(args[key])) throw new Error(`Invalid /workspace path for ${key} (fail-closed)`)
         }
+        if (operation === 'grep' && args.path != null && !isSafeVfsPath(args.path)) {
+          throw new Error('Invalid /workspace path for path (fail-closed)')
+        }
         const scope = turnScopeRef?.current
         const res = await fetchImpl(
           `${baseUrl()}/sessions/${encodeURIComponent(sessionId)}/vfs/${operation}`,
