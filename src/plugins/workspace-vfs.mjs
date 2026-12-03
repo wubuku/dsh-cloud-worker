@@ -1,0 +1,157 @@
+/**
+ * Host-neutral Virtual Workspace VFS bridge (`dsh-cloud-workspace-vfs`).
+ *
+ * The control plane owns identity, tenancy and project access. This plugin only
+ * exposes the authorized `/workspace` operation surface to the model and forwards
+ * structured JSON to the control-plane bridge. It never accepts shell commands.
+ */
+
+const SAFE_OP = /^(ls|stat|read|write|edit|mkdir|mv|delete|glob|grep|savepoint|undo-preview|undo-apply)$/
+
+export function isSafeVfsPath(path) {
+  if (typeof path !== 'string' || path.length === 0 || path.length > 512) return false
+  if (!path.startsWith('/workspace')) return false
+  if (path.includes('\\') || path.includes('\0')) return false
+  return !path.split('/').some((segment) => segment === '..' || segment === '.')
+}
+
+export function readOnlyVfsOps(permissionMode) {
+  const all = ['ls', 'stat', 'read', 'glob', 'grep', 'savepoint', 'undo-preview']
+  if (String(permissionMode).toLowerCase() === 'read_only') return all
+  return [...all, 'write', 'edit', 'mkdir', 'mv', 'delete', 'undo-apply']
+}
+
+export function formatWorkspaceReminder(vfsEnabled) {
+  if (!vfsEnabled) return ''
+  return [
+    '<virtual_workspace>',
+    'Project truth is under `/context` (read-only). Long-lived drafts live under `/workspace`.',
+    'Published platform skills live under `/skills/platform` (read-only).',
+    'When a long draft has been written to `/workspace`, retain its path and a short summary in conversation instead of repeating the full body.',
+    '</virtual_workspace>',
+  ].join('\n')
+}
+
+export function registerWorkspaceVfsTools(agentCtx, options) {
+  const {
+    sessionId,
+    turnScopeRef,
+    permissionMode,
+    vfsEnabled = true,
+    internalSecret,
+    fetchImpl = globalThis.fetch,
+  } = options
+  if (!vfsEnabled) return () => {}
+
+  const allowedOps = new Set(readOnlyVfsOps(permissionMode))
+  const baseUrl = () => {
+    const url = String(turnScopeRef?.current?.vfsBaseUrl ?? '').replace(/\/+$/, '')
+    if (!url) throw new Error('Control-plane vfsBaseUrl is not configured (fail-closed)')
+    return url
+  }
+
+  const register = (name, description, parameters, operation, pathArgs) => {
+    if (!allowedOps.has(operation)) return () => {}
+    return agentCtx.tools.register({
+      name,
+      description,
+      parameters,
+      output: {
+        schema: { type: 'object' },
+        render(_args, value) {
+          return [{ type: 'text', text: `<vfs_result op="${operation}">\n${JSON.stringify(value)}\n</vfs_result>` }]
+        },
+      },
+      isConcurrencySafe() { return operation === 'ls' || operation === 'stat' || operation === 'read' || operation === 'glob' || operation === 'grep' || operation === 'undo-preview' },
+      async execute(args, exec) {
+        for (const key of pathArgs) {
+          if (!isSafeVfsPath(args[key])) throw new Error(`Invalid /workspace path for ${key} (fail-closed)`)
+        }
+        const scope = turnScopeRef?.current
+        const res = await fetchImpl(
+          `${baseUrl()}/sessions/${encodeURIComponent(sessionId)}/vfs/${operation}`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Internal-Worker-Secret': internalSecret || '',
+              ...(scope?.tenantId ? { 'X-Tenant-Id': scope.tenantId } : {}),
+              ...(scope?.requestId ? { 'X-Request-Id': scope.requestId } : {}),
+            },
+            body: JSON.stringify({ ...args, tenantId: scope?.tenantId, userId: scope?.userId }),
+            signal: exec?.signal,
+          },
+        )
+        if (!res.ok) {
+          throw new Error(`vfs_${operation} failed (${res.status}): ${await res.text()}`)
+        }
+        const raw = await res.json()
+        return raw?.data ?? raw
+      },
+    })
+  }
+
+  const disposers = [
+    register('vfs_ls', 'List one directory in the project virtual workspace.', {
+      type: 'object', required: ['path'], properties: { path: { type: 'string' }, limit: { type: 'integer' } },
+    }, 'ls', ['path']),
+    register('vfs_stat', 'Read metadata for one file or directory in /workspace.', {
+      type: 'object', required: ['path'], properties: { path: { type: 'string' } },
+    }, 'stat', ['path']),
+    register('vfs_read', 'Read a line slice from one /workspace file.', {
+      type: 'object', required: ['path'], properties: {
+        path: { type: 'string' }, startLine: { type: 'integer' }, endLine: { type: 'integer' },
+      },
+    }, 'read', ['path']),
+    register('vfs_write', 'Create or replace one /workspace file using CAS expectedVersion when supplied.', {
+      type: 'object', required: ['path', 'content'], properties: {
+        path: { type: 'string' }, content: { type: 'string' },
+        expectedVersion: { type: 'integer' }, createParents: { type: 'boolean' },
+      },
+    }, 'write', ['path']),
+    register('vfs_edit', 'Replace exact text inside one /workspace file using CAS expectedVersion.', {
+      type: 'object', required: ['path', 'oldText', 'newText'], properties: {
+        path: { type: 'string' }, oldText: { type: 'string' },
+        newText: { type: 'string' }, expectedVersion: { type: 'integer' },
+      },
+    }, 'edit', ['path']),
+    register('vfs_mkdir', 'Create a directory under /workspace.', {
+      type: 'object', required: ['path'], properties: {
+        path: { type: 'string' }, createParents: { type: 'boolean' },
+      },
+    }, 'mkdir', ['path']),
+    register('vfs_mv', 'Move or rename a file or directory within /workspace.', {
+      type: 'object', required: ['fromPath', 'toPath'], properties: {
+        fromPath: { type: 'string' }, toPath: { type: 'string' },
+      },
+    }, 'mv', ['fromPath', 'toPath']),
+    register('vfs_delete', 'Soft-delete a file or directory under /workspace.', {
+      type: 'object', required: ['path'], properties: {
+        path: { type: 'string' }, recursive: { type: 'boolean' },
+      },
+    }, 'delete', ['path']),
+    register('vfs_glob', 'Glob files under /workspace with a safe relative pattern.', {
+      type: 'object', required: ['pattern'], properties: {
+        pattern: { type: 'string' }, limit: { type: 'integer' },
+      },
+    }, 'glob', []),
+    register('vfs_grep', 'Search text across /workspace or one subtree.', {
+      type: 'object', required: ['query'], properties: {
+        query: { type: 'string' }, path: { type: 'string' },
+        regex: { type: 'boolean' }, ignoreCase: { type: 'boolean' }, limit: { type: 'integer' },
+      },
+    }, 'grep', []),
+    register('vfs_savepoint', 'Create a named savepoint in the project workspace.', {
+      type: 'object', required: ['name'], properties: { name: { type: 'string' } },
+    }, 'savepoint', []),
+    register('vfs_undo_preview', 'Preview a savepoint undo and all CAS conflicts.', {
+      type: 'object', required: ['savepointId'], properties: { savepointId: { type: 'string' } },
+    }, 'undo-preview', []),
+    register('vfs_undo_apply', 'Apply a savepoint undo; refuse when concurrent actor modifications exist unless force=true.', {
+      type: 'object', required: ['savepointId'], properties: {
+        savepointId: { type: 'string' }, force: { type: 'boolean' },
+      },
+    }, 'undo-apply', []),
+  ]
+  return () => disposers.forEach((dispose) => dispose())
+}

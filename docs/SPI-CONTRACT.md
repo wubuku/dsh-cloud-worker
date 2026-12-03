@@ -41,7 +41,8 @@
     "allowedDomains": ["episode", "storyboard"],
     "llmProxyUrl": "http://api-server:8080/internal/agent/llm",
     "llmToken": "<delegated token>",
-    "skillsBaseUrl": "http://api-server:8080/internal/agent"
+    "skillsBaseUrl": "http://api-server:8080/internal/agent",
+    "vfsBaseUrl": "http://api-server:8080/internal/agent/dsh"
   }
 }
 ```
@@ -93,3 +94,14 @@
 ### 2.4 业务工具执行（`delegatedAuth.mcpEndpoint`）
 
 - 标准 JSON-RPC 2.0 Streamable HTTP MCP：`tools/list` + `tools/call`，携带当前 Turn 的 `Authorization: Bearer <mcpToken>` 与 `X-Allowed-Domains`。
+
+### 2.5 项目虚拟工作区（`VFS_BASE_URL` 或 `delegatedAuth.vfsBaseUrl`）
+
+- 所有请求携带 `X-Internal-Worker-Secret`、`X-Tenant-Id` 与请求体 `{ tenantId, userId }`。
+- `POST /sessions/:sessionId/vfs/:op`，其中 `op` 只能是
+  `ls | stat | read | write | edit | mkdir | mv | delete | glob | grep | savepoint | undo-preview | undo-apply`。
+- 路径只接受 `/workspace` 子树；`/context` 与 `/skills/platform` 是只读投影。
+- `permissionMode=READ_ONLY` 时 Worker 不注册任何写工具，只暴露
+  `ls/stat/read/glob/grep/savepoint/undo-preview`。
+- 写操作与 Undo 必须返回控制面 SSE `workspace.updated`；CAS 冲突返回
+  `workspace.undo_conflict`，Worker 不得强制覆盖。

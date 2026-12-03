@@ -24,6 +24,7 @@ import { MessageId } from '@deepseek-ai/dsh-llm'
 import { installAgentBudgetGuard } from './budget-guard.mjs'
 import { registerScopedMcpTools } from './tool-bridge.mjs'
 import { formatAvailableSkillsReminder, registerReadOnlySkillTools } from './skill-bridge.mjs'
+import { formatWorkspaceReminder, registerWorkspaceVfsTools } from './workspace-vfs.mjs'
 
 export const name = 'dsh-cloud-http-worker'
 
@@ -67,6 +68,7 @@ export class CloudHttpWorker {
     this.defaultModel = config.defaultModel ?? 'cloud-scripted-v1'
     this.defaultLlmProxyUrl = config.llmProxyBaseUrl ?? ''
     this.skillsBaseUrl = config.skillsBaseUrl ?? ''
+    this.vfsBaseUrl = config.vfsBaseUrl ?? ''
     this.mcpToolPrefix = config.mcpToolPrefix ?? 'scenemill'
     this.persistence = config.persistence
     this.turnCredentials = config.turnCredentials
@@ -319,6 +321,8 @@ export class CloudHttpWorker {
           delegatedAuth: payload.delegatedAuth,
           availableSkills: payload.availableSkills,
           skillsBaseUrl: payload.delegatedAuth?.skillsBaseUrl,
+          vfsBaseUrl: payload.delegatedAuth?.vfsBaseUrl,
+          permissionMode: payload.permissionMode,
           requestId: payload.requestId,
         })
 
@@ -332,6 +336,7 @@ export class CloudHttpWorker {
           projectId: payload.projectId,
           requestId: payload.requestId,
           skillsBaseUrl: payload.delegatedAuth?.skillsBaseUrl || this.skillsBaseUrl,
+          vfsBaseUrl: payload.delegatedAuth?.vfsBaseUrl || this.vfsBaseUrl,
         }
         entry.turnSink.current = (proposal) => {
           proposals.push(proposal)
@@ -384,8 +389,11 @@ export class CloudHttpWorker {
         })
 
         const skillsReminder = formatAvailableSkillsReminder(entry.turnSkills.current)
+        const workspaceReminder = formatWorkspaceReminder(
+          Boolean(entry.turnScope.current.vfsBaseUrl))
         const promptText = payload.prompt?.text ?? ''
-        const combinedText = skillsReminder ? `${skillsReminder}\n\n${promptText}` : promptText
+        const combinedText = [workspaceReminder, skillsReminder, promptText]
+          .filter(Boolean).join('\n\n')
 
         try {
           agent.followup({
@@ -489,6 +497,7 @@ export class CloudHttpWorker {
         projectId: opts.projectId,
         requestId: opts.requestId,
         skillsBaseUrl: opts.skillsBaseUrl || this.skillsBaseUrl,
+        vfsBaseUrl: opts.vfsBaseUrl || this.vfsBaseUrl,
       },
     }
 
@@ -508,6 +517,14 @@ export class CloudHttpWorker {
         turnScopeRef: turnScope,
         turnSkillsRef: turnSkills,
         skillsBaseUrl: this.skillsBaseUrl,
+        internalSecret: this.internalSecret,
+        fetchImpl: this.fetchImpl,
+      })
+      registerWorkspaceVfsTools(agentCtx, {
+        sessionId,
+        turnScopeRef: turnScope,
+        permissionMode: opts.permissionMode,
+        vfsEnabled: Boolean(turnScope.current.vfsBaseUrl),
         internalSecret: this.internalSecret,
         fetchImpl: this.fetchImpl,
       })

@@ -97,6 +97,7 @@ export async function startCloudWorker(options = {}) {
     defaultModel: options.defaultModel ?? process.env.DEFAULT_LLM_MODEL ?? 'cloud-scripted-v1',
     llmProxyBaseUrl: options.llmProxyBaseUrl ?? process.env.LLM_PROXY_BASE_URL ?? '',
     skillsBaseUrl: options.skillsBaseUrl ?? process.env.SKILLS_BASE_URL,
+    vfsBaseUrl: options.vfsBaseUrl ?? process.env.VFS_BASE_URL,
     mcpToolPrefix: options.mcpToolPrefix ?? process.env.MCP_TOOL_PREFIX ?? 'scenemill',
     persistence,
     turnCredentials: llmState?.turnCredentials,
