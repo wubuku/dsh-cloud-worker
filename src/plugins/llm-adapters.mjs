@@ -5,6 +5,7 @@
  *    Zero-key deterministic streaming adapter for offline E2E & CI verification.
  *    Supports `[delay:<ms>]` for cancel/wall-clock/lease tests and
  *    `[skill:<slug>]` / `[skill-resource:<slug>:<path>]` for read-only skill tests.
+ *    `[vfs-plan:<token>]` / `[vfs-read-plan]` exercise session-private VFS persistence.
  *
  * 2. `cloud-proxy` (alias: `scenemill-proxy`) — OpenAiCompatibleProxyLlmAdapter:
  *    Streams OpenAI-compatible SSE from the control plane's internal LLM proxy
@@ -74,6 +75,41 @@ export class ScriptedDemoLlmAdapter extends LlmAdapter {
 
     // Deterministic read-only Skill progressive-disclosure hooks for offline tests
     if (!hasToolResult) {
+      const planWriteMatch = lastUserText.match(/\[vfs-plan:([A-Za-z0-9._:-]+)\]/)
+      if (planWriteMatch) {
+        const callId = `call_${randomUUID().slice(0, 8)}`
+        const toolArgs = JSON.stringify({
+          path: '/session/plan.md',
+          content: `# Resume plan\n\n${planWriteMatch[1]}\n`,
+          createParents: true,
+        })
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index: 0, id: callId, name: 'vfs_write', argumentsDelta: toolArgs }
+        yield {
+          type: 'block-end',
+          index: 0,
+          block: { type: 'tool-call', id: callId, name: 'vfs_write', arguments: toolArgs },
+        }
+        yield { type: 'usage', usage: { inputTokens: 280, outputTokens: 44, totalTokens: 324 } }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        return
+      }
+
+      if (/\[vfs-read-plan\]/.test(lastUserText)) {
+        const callId = `call_${randomUUID().slice(0, 8)}`
+        const toolArgs = JSON.stringify({ path: '/session/plan.md' })
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index: 0, id: callId, name: 'vfs_read', argumentsDelta: toolArgs }
+        yield {
+          type: 'block-end',
+          index: 0,
+          block: { type: 'tool-call', id: callId, name: 'vfs_read', arguments: toolArgs },
+        }
+        yield { type: 'usage', usage: { inputTokens: 260, outputTokens: 36, totalTokens: 296 } }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        return
+      }
+
       const autoCutMatch = lastUserText.match(
         /\[autocut:(workspace|compile|start):([^:\]]+)(?::([a-z0-9-]+))?\]/,
       )

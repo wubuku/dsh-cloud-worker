@@ -15,6 +15,8 @@ function createInMemoryControlPlaneGateway(options = {}) {
   const mcpToolCallsSeen = []
   const llmProxyHeadersSeen = []
   const skillRequestsSeen = []
+  const vfsCallsSeen = []
+  const vfsFiles = new Map()
   let renewCalls = 0
   let releaseFailureStatus = undefined
 
@@ -33,6 +35,38 @@ function createInMemoryControlPlaneGateway(options = {}) {
   const mockFetch = async (url, init = {}) => {
     const u = new URL(url)
     const body = init.body ? JSON.parse(init.body) : undefined
+
+    const vfsMatch = u.pathname.match(/^\/internal\/agent\/dsh\/sessions\/([^/]+)\/vfs\/([^/]+)$/)
+    if (vfsMatch && init.method === 'POST') {
+      const sessionId = decodeURIComponent(vfsMatch[1])
+      const operation = vfsMatch[2]
+      vfsCallsSeen.push({ sessionId, operation, body })
+      const key = `${sessionId}:${body.path}`
+      if (operation === 'write') {
+        const previous = vfsFiles.get(key)
+        const record = {
+          path: body.path,
+          type: 'FILE',
+          version: (previous?.version ?? 0) + 1,
+          content: body.content ?? '',
+        }
+        vfsFiles.set(key, record)
+        return jsonResponse(200, { data: { path: record.path, type: record.type, version: record.version } })
+      }
+      if (operation === 'read') {
+        const record = vfsFiles.get(key)
+        if (!record) return jsonResponse(404, { code: 'NOT_FOUND', message: 'file not found' })
+        return jsonResponse(200, { data: {
+          path: record.path,
+          version: record.version,
+          content: record.content,
+          startLine: 1,
+          endLine: record.content.split('\n').length,
+          totalLines: record.content.split('\n').length,
+        } })
+      }
+      return jsonResponse(400, { code: 'UNSUPPORTED', message: `unsupported vfs operation ${operation}` })
+    }
 
     // Read-only Skill progressive-disclosure internal endpoints
     const skillMatch = u.pathname.match(/^\/internal\/agent\/dsh\/sessions\/([^/]+)\/skills\/([^/]+)(\/resource)?$/)
@@ -284,6 +318,8 @@ function createInMemoryControlPlaneGateway(options = {}) {
     mcpToolCallsSeen,
     llmProxyHeadersSeen,
     skillRequestsSeen,
+    vfsCallsSeen,
+    vfsFiles,
     getRenewCalls: () => renewCalls,
     failNextRelease: (status) => { releaseFailureStatus = status },
     markCancelRequested: (sessionId) => {
@@ -557,6 +593,67 @@ test('read-only Skill progressive disclosure loads SKILL.md and reference resour
     assert.equal(compileKeys.length, 1)
     assert.equal(startKeys.length, 1)
     assert.notEqual(compileKeys[0], startKeys[0])
+  } finally {
+    await worker.drainAndClose()
+    await ctx.fiber.dispose()
+  }
+})
+
+test('session-private VFS plan survives a later Turn without project workspace leakage', async () => {
+  const gateway = createInMemoryControlPlaneGateway()
+  const auth = 'local-test-auth'
+  const { ctx, worker, address } = await startCloudWorker({
+    port: 0,
+    host: 'localhost',
+    internalSecret: auth,
+    idleEvictMs: 500,
+    persistenceBaseUrl: 'http://mock-cp.local/internal/v1/persistence',
+    vfsBaseUrl: 'http://mock-cp.local/internal/agent/dsh',
+    fetchImpl: gateway.mockFetch,
+  })
+
+  const baseUrl = `http://localhost:${address.port}`
+  const sessionId = 'sess-vfs-plan-1'
+  const token = 'resume-token-42'
+  const payload = (text) => ({
+    tenantId: 'tenant-1',
+    userId: 'user-1',
+    projectId: 'proj-demo-001',
+    sessionId,
+    permissionMode: 'request_approval',
+    prompt: { text },
+  })
+
+  try {
+    const writeRes = await fetch(`${baseUrl}/internal/v1/turns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Internal-Worker-Secret': auth },
+      body: JSON.stringify(payload(`[vfs-plan:${token}] 保存长程任务检查点`)),
+    })
+    assert.equal(writeRes.status, 200)
+    const writeFrames = await readNdjson(writeRes)
+    assert.ok(writeFrames.some((f) => f.type === 'tool_call' && f.name === 'vfs_write'))
+    assert.ok(writeFrames.some((f) => f.type === 'tool_result' && f.isError === false))
+    assert.equal(gateway.vfsFiles.get(`${sessionId}:/session/plan.md`)?.content.includes(token), true)
+
+    // Force eviction so the next Turn must resume from durable control-plane state.
+    await new Promise((resolve) => setTimeout(resolve, 650))
+
+    const readRes = await fetch(`${baseUrl}/internal/v1/turns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Internal-Worker-Secret': auth },
+      body: JSON.stringify(payload('[vfs-read-plan] 继续执行长程任务')),
+    })
+    assert.equal(readRes.status, 200)
+    const readFrames = await readNdjson(readRes)
+    assert.ok(readFrames.some((f) => f.type === 'tool_call' && f.name === 'vfs_read'))
+    const text = readFrames.filter((f) => f.type === 'text_delta').map((f) => f.delta).join('')
+    assert.match(text, new RegExp(token))
+    assert.deepEqual(
+      gateway.vfsCallsSeen.map((call) => call.operation),
+      ['write', 'read'],
+    )
+    assert.equal([...gateway.vfsFiles.keys()].every((key) => key.startsWith(`${sessionId}:/session/`)), true)
   } finally {
     await worker.drainAndClose()
     await ctx.fiber.dispose()

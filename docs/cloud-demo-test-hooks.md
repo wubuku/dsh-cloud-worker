@@ -29,6 +29,14 @@ It emits one normative MCP tool call:
 
 Both tools are authorized only from `availableSkills` in the current Turn.
 
+## Session-private VFS resume dispatch
+
+- `[vfs-plan:<token>]` → `vfs_write` of `/session/plan.md` with the token
+- `[vfs-read-plan]` → `vfs_read` of `/session/plan.md`
+
+These hooks prove that a long-running plan survives a later Turn without
+crossing into project-public `/workspace` state.
+
 ## v0.1.2 credential behavior
 
 When only `LLM_PROXY_BASE_URL` is configured, `cloud-proxy` now receives
