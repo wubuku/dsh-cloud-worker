@@ -28,8 +28,16 @@ function resolveDshRoot(explicitRoot) {
 function link(name, target) {
   const linkPath = path.join(modulesDir, name)
   fs.mkdirSync(path.dirname(linkPath), { recursive: true })
-  fs.rmSync(linkPath, { force: true, recursive: true })
-  fs.symlinkSync(target, linkPath, 'dir')
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    try {
+      fs.rmSync(linkPath, { force: true, recursive: true })
+      fs.symlinkSync(target, linkPath, 'dir')
+      return
+    } catch (error) {
+      if (error?.code !== 'EEXIST' || attempt === 9) throw error
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2)
+    }
+  }
 }
 
 export function ensureRuntimeLinks(explicitRoot) {

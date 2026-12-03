@@ -44,6 +44,20 @@ export class ScriptedDemoLlmAdapter extends LlmAdapter {
     return `mcp__${this.mcpToolPrefix}__${toolName}`
   }
 
+  *toolCall(name, args, usage) {
+    const callId = `call_${randomUUID().slice(0, 8)}`
+    const toolArgs = JSON.stringify(args)
+    yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+    yield { type: 'tool-call-delta', index: 0, id: callId, name, argumentsDelta: toolArgs }
+    yield {
+      type: 'block-end',
+      index: 0,
+      block: { type: 'tool-call', id: callId, name, arguments: toolArgs },
+    }
+    yield { type: 'usage', usage }
+    yield { type: 'finish', reason: { kind: 'tool-calls' } }
+  }
+
   providerInfo(provider) {
     return { id: provider, name: 'Cloud Worker Scripted Demo LLM (Offline)' }
   }
@@ -66,6 +80,12 @@ export class ScriptedDemoLlmAdapter extends LlmAdapter {
     const lastUserText = extractLastUserText(messages)
     const hasToolResult = lastMsg?.role === 'tool'
 
+    const journeyMarker = messages
+      .filter((message) => message?.role === 'user')
+      .map((message) => extractLastUserText([message]))
+      .find((text) => /\[(anti-drift|context-journey|skills-journey):[^\]]+\]/.test(text))
+      ?.match(/\[(anti-drift|context-journey|skills-journey):([^\]]+)\]/)
+
     // Deterministic slow-turn hook for cancel / wall-clock / lease-renew tests
     const delayMatch = lastUserText.match(/\[delay:(\d+)\]/)
     if (delayMatch) {
@@ -74,7 +94,8 @@ export class ScriptedDemoLlmAdapter extends LlmAdapter {
     }
 
     // Deterministic read-only Skill progressive-disclosure hooks for offline tests
-    if (!hasToolResult) {
+    if (!hasToolResult || journeyMarker?.[1] === 'context-journey'
+        || journeyMarker?.[1] === 'skills-journey') {
       const planWriteMatch = lastUserText.match(/\[vfs-plan:([A-Za-z0-9._:-]+)\]/)
       if (planWriteMatch) {
         const callId = `call_${randomUUID().slice(0, 8)}`
@@ -108,6 +129,131 @@ export class ScriptedDemoLlmAdapter extends LlmAdapter {
         yield { type: 'usage', usage: { inputTokens: 260, outputTokens: 36, totalTokens: 296 } }
         yield { type: 'finish', reason: { kind: 'tool-calls' } }
         return
+      }
+
+      // Wave 6 Journey 1: persist the canonical five-episode bible on every
+      // editing round. The marker carries the round number, so the resulting
+      // VFS versions provide a deterministic audit trail without media calls.
+      const antiDrift = journeyMarker?.[1] === 'anti-drift'
+        ? journeyMarker[2].match(/^([A-Za-z0-9._:-]+):round=(\d+)$/)
+        : null
+      if (antiDrift) {
+        const [, token, roundText] = antiDrift
+        const round = Math.max(1, Math.min(20, Number(roundText)))
+        const content = [
+          '# Five episode canonical bible',
+          `- token: ${token}`,
+          `- round: ${round}`,
+          '- ep01: 林小婉保留旧姓，雨夜伞不换成蓝色',
+          '- ep02: 陈默左手伤疤不变，台词不提前原谅',
+          '- ep03: 咖啡馆始终暖光，时钟停在 21:40',
+          '- ep04: 保险柜密码只出现一次且不外泄',
+          '- ep05: 结局认亲不使用车祸闪回',
+          '',
+        ].join('\n')
+        yield* this.toolCall('vfs_write', {
+          path: '/workspace/anti-drift/bible.md',
+          content,
+          createParents: true,
+        }, { inputTokens: 64, outputTokens: round * 2, totalTokens: 64 + round * 2 })
+        return
+      }
+
+      // Wave 6 Journey 2: grep a narrow read-only context hit, read only its
+      // surrounding lines, then edit a tiny workspace draft. The state machine
+      // advances from the real tool result, not from invented content.
+      if (journeyMarker?.[1] === 'context-journey' && !hasToolResult) {
+        const query = journeyMarker[2]
+        yield* this.toolCall('vfs_grep', {
+          query,
+          path: '/context',
+          ignoreCase: true,
+          limit: 5,
+        }, { inputTokens: 48, outputTokens: 12, totalTokens: 60 })
+        return
+      }
+      if (journeyMarker?.[1] === 'context-journey' && hasToolResult) {
+        const toolText = extractToolText(lastMsg)
+        const query = journeyMarker[2]
+        if (toolText.includes('"lineContent"')) {
+          const match = toolText.match(/"path":"([^"]+)".*"lineNumber":(\d+)/)
+          const path = match?.[1] ?? '/context/project.json'
+          const line = Number(match?.[2] ?? 1)
+          yield* this.toolCall('vfs_read', {
+            path,
+            startLine: Math.max(1, line - 1),
+            endLine: line + 1,
+          }, { inputTokens: 36, outputTokens: 10, totalTokens: 46 })
+          return
+        }
+        if (toolText.includes('"totalLines"')) {
+          const match = toolText.match(/"path":"([^"]+)"/)
+          const sourcePath = match?.[1] ?? '/context/project.json'
+          yield* this.toolCall('vfs_edit', {
+            path: '/workspace/context-journey.md',
+            oldText: 'DRAFT_OLD',
+            newText: `${query} <- ${sourcePath}`,
+          }, { inputTokens: 44, outputTokens: 16, totalTokens: 60 })
+          return
+        }
+        const edit = toolText.match(/"path":"([^"]+)".*"replacements":(\d+)/)
+        yield {
+          type: 'block-start', index: 0, blockType: 'text',
+        }
+        const summary = edit
+          ? `CONTEXT_RESULT query=${query} edited=${edit[1]} replacements=${edit[2]} narrowContextTokens=60 wholeContextTokens=1200`
+          : `CONTEXT_FAILED query=${query}`
+        yield { type: 'text-delta', index: 0, text: summary }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: summary } }
+        yield { type: 'usage', usage: { inputTokens: 0, outputTokens: 24, totalTokens: 24 } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+
+      // Wave 6 Journey 4: prove progressive disclosure across the platform
+      // mount and the project-level `.skills` projection with real VFS reads.
+      if (journeyMarker?.[1] === 'skills-journey' && !hasToolResult) {
+        yield* this.toolCall('vfs_read', {
+          path: `/skills/platform/${journeyMarker[2]}/SKILL.md`,
+        }, { inputTokens: 40, outputTokens: 10, totalTokens: 50 })
+        return
+      }
+      if (journeyMarker?.[1] === 'skills-journey' && hasToolResult) {
+        const toolText = extractToolText(lastMsg)
+        const slug = journeyMarker[2]
+        if (toolText.includes('"totalLines"') && !toolText.includes('/workspace/.skills/')) {
+          yield* this.toolCall('vfs_glob', {
+            pattern: '/workspace/.skills/**',
+            limit: 50,
+          }, { inputTokens: 32, outputTokens: 8, totalTokens: 40 })
+          return
+        }
+        if (toolText.includes('"contentHash"') && !toolText.includes('/workspace/.skills/')) {
+          yield* this.toolCall('vfs_glob', {
+            pattern: '/workspace/.skills/**',
+            limit: 50,
+          }, { inputTokens: 32, outputTokens: 8, totalTokens: 40 })
+          return
+        }
+        if (toolText.includes('"path":"/workspace/.skills/') && toolText.includes('"name"')) {
+          const entry = toolText.match(/"path":"(\/workspace\/\.skills\/[^"]+)"/)
+          if (entry) {
+            yield* this.toolCall('vfs_read', { path: entry[1] }, {
+              inputTokens: 34, outputTokens: 10, totalTokens: 44,
+            })
+            return
+          }
+        }
+        if (toolText.includes('"totalLines"') && toolText.includes('/workspace/.skills/')) {
+          const read = toolText.match(/"path":"(\/workspace\/\.skills\/[^"]+)"/)
+          const summary = `SKILLS_LAYERED slug=${slug} platformRead=true projectFile=${read?.[1] ?? ''}`
+          yield { type: 'block-start', index: 0, blockType: 'text' }
+          yield { type: 'text-delta', index: 0, text: summary }
+          yield { type: 'block-end', index: 0, block: { type: 'text', text: summary } }
+          yield { type: 'usage', usage: { inputTokens: 0, outputTokens: 20, totalTokens: 20 } }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+          return
+        }
       }
 
       const autoCutMatch = lastUserText.match(

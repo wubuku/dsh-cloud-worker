@@ -100,7 +100,12 @@
 - 所有请求携带 `X-Internal-Worker-Secret`、`X-Tenant-Id` 与请求体 `{ tenantId, userId }`。
 - `POST /sessions/:sessionId/vfs/:op`，其中 `op` 只能是
   `ls | stat | read | write | edit | mkdir | mv | delete | glob | grep | savepoint | undo-preview | undo-apply`。
-- 路径只接受 `/workspace` 子树；`/context` 与 `/skills/platform` 是只读投影。
+- 读操作接受 `/workspace`、`/session`、`/context` 与 `/skills/platform`；
+  `/context` 与 `/skills/platform` 是控制面投影，始终只读。`/session` 按会话
+  ID 硬隔离，控制面负责校验会话归属、租户和 actor。
+- 写操作（`write/edit/mkdir/mv/delete/undo-apply/savepoint`）只接受
+  `/workspace` 与 `/session`；跨挂载移动（例如 `/session/a.md` 到
+  `/workspace/a.md`）由控制面 fail-closed 拒绝。
 - `permissionMode=READ_ONLY` 时 Worker 不注册任何写工具，只暴露
   `ls/stat/read/glob/grep/savepoint/undo-preview`。
 - 写操作与 Undo 必须返回控制面 SSE `workspace.updated`；CAS 冲突返回
