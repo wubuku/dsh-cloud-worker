@@ -566,6 +566,7 @@ export class CloudHttpWorker {
     const schedule = () => {
       if (state.stopped) return
       const expiresAt = Date.parse(entry.turnAuth.current?.tokenExpiresAt || auth.tokenExpiresAt)
+      if (!Number.isFinite(expiresAt)) return
       const delay = Math.max(1_000, expiresAt - Date.now() - 60_000)
       state.timer = setTimeout(async () => {
         try {
