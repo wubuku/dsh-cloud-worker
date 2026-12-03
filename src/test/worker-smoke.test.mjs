@@ -369,7 +369,7 @@ test('stripped headless DSH worker executes MCP tool call, Tier 2 proposal, cold
         projectId: 'proj-demo-001',
         sessionId: 'sess-smoke-1',
         preset: 'script_copilot',
-        prompt: { text: '请帮我检查当前项目的角色参考图缺失情况' },
+        prompt: { text: '[force-tool] 请检查当前项目的角色参考图缺失情况' },
         delegatedAuth: {
           mcpEndpoint: 'http://mock-cp.local/mcp',
           mcpToken: 'delegated-token-turn-1',
@@ -395,7 +395,7 @@ test('stripped headless DSH worker executes MCP tool call, Tier 2 proposal, cold
         projectId: 'proj-demo-001',
         sessionId: 'sess-smoke-1',
         preset: 'script_copilot',
-        prompt: { text: '再次检查角色参考图' },
+        prompt: { text: '[force-tool] 再次检查角色参考图' },
         delegatedAuth: {
           mcpEndpoint: 'http://mock-cp.local/mcp',
           mcpToken: 'delegated-token-turn-1b',
@@ -420,7 +420,7 @@ test('stripped headless DSH worker executes MCP tool call, Tier 2 proposal, cold
         projectId: 'proj-demo-001',
         sessionId: 'sess-smoke-1',
         preset: 'storyboard_director',
-        prompt: { text: '帮我生成视频，镜头 panel-ep03-s01' },
+        prompt: { text: '[force-tool] 帮我生成视频，镜头 panel-ep03-s01' },
         delegatedAuth: {
           mcpEndpoint: 'http://mock-cp.local/mcp',
           mcpToken: 'delegated-token-turn-2',
@@ -847,6 +847,7 @@ test('fail-closed tenant isolation, 409 SESSION_BUSY, 413 limit, lease-loss abor
         tenantId: 'tenant-A',
         userId: 'user-1',
         sessionId: 'sess-proxy-1',
+        turnId: 'trn-proxy-1',
         provider: 'cloud-proxy',
         model: 'deepseek-chat',
         prompt: { text: '测试代理路径' },
@@ -864,6 +865,8 @@ test('fail-closed tenant isolation, 409 SESSION_BUSY, 413 limit, lease-loss abor
     assert.ok(combinedText.includes('代理流式响应'), JSON.stringify(proxyFrames))
     assert.equal(gateway.llmProxyHeadersSeen.at(-1)?.['X-Tenant-Id'], 'tenant-A')
     assert.equal(gateway.llmProxyHeadersSeen.at(-1)?.['X-User-Id'], 'user-1')
+    assert.equal(gateway.llmProxyHeadersSeen.at(-1)?.['X-Agent-Session-Id'], 'sess-proxy-1')
+    assert.equal(gateway.llmProxyHeadersSeen.at(-1)?.['X-Agent-Turn-Id'], 'trn-proxy-1')
 
     // Prometheus metrics
     const metricsRes = await fetch(`${baseUrl}/internal/v1/metrics`)

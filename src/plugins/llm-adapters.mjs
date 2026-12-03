@@ -319,7 +319,7 @@ export class ScriptedDemoLlmAdapter extends LlmAdapter {
       }
     }
 
-    if (!hasToolResult && /角色|对白|剧本|分镜|视频|生成|script|character|video/i.test(lastUserText)) {
+    if (!hasToolResult && /\[force-tool\]/.test(lastUserText)) {
       const wantsVideo = /生成视频|提交视频|video/i.test(lastUserText)
       const toolName = wantsVideo
         ? 'propose_video_generation'
@@ -420,6 +420,8 @@ export class OpenAiCompatibleProxyLlmAdapter extends LlmAdapter {
         ...(this.internalSecret ? { 'X-Internal-Worker-Secret': this.internalSecret } : {}),
         ...(creds?.tenantId ? { 'X-Tenant-Id': creds.tenantId } : {}),
         ...(creds?.userId ? { 'X-User-Id': creds.userId } : {}),
+        ...(creds?.sessionId ? { 'X-Agent-Session-Id': creds.sessionId } : {}),
+        ...(creds?.turnId ? { 'X-Agent-Turn-Id': creds.turnId } : {}),
       },
       body: JSON.stringify(body),
       signal: options.signal,

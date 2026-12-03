@@ -325,6 +325,8 @@ export class CloudHttpWorker {
             // v0.1.2：仅配置 LLM_PROXY_BASE_URL 时也必须携带租户/用户头。
             tenantId: payload.tenantId,
             userId: payload.userId,
+            sessionId,
+            turnId: payload.turnId,
           })
         }
 

@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { ensureRuntimeLinks } from '../../scripts/link-runtime.mjs'
 import { ScriptedDemoLlmAdapter } from '../plugins/llm-adapters.mjs'
+import { OpenAiCompatibleProxyLlmAdapter } from '../plugins/llm-adapters.mjs'
 
 ensureRuntimeLinks()
 
@@ -104,4 +105,33 @@ test('deterministic journeys drive anti-drift, narrow context edit, and layered 
     tool('{"path":"/workspace/.skills/vfs-hot-skill.md","content":"项目技能","totalLines":1}'),
   ])
   assert.match(layered.text, /SKILLS_LAYERED slug=vfs-hot-skill platformRead=true/)
+})
+
+test('proxy adapter forwards session and turn callback binding headers', async () => {
+  const credentials = new Map()
+  const adapter = new OpenAiCompatibleProxyLlmAdapter({
+    proxyBaseUrl: 'https://proxy.invalid',
+    fetchImpl: async (_url, init) => {
+      assert.equal(init.headers['X-Agent-Session-Id'], 'ags_binding')
+      assert.equal(init.headers['X-Agent-Turn-Id'], 'trn_binding')
+      credentials.set('seen', true)
+      return new Response('data: [DONE]\n\n', {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      })
+    },
+    turnCredentials: credentials,
+  })
+  credentials.set('ags_binding', {
+    llmProxyUrl: 'https://proxy.invalid',
+    tenantId: 'tenant-a',
+    userId: 'user-a',
+    sessionId: 'ags_binding',
+    turnId: 'trn_binding',
+  })
+  const messages = [{ role: 'user', content: [{ type: 'text', text: '回复 OK' }] }]
+  for await (const _chunk of adapter.stream({ sessionId: 'ags_binding', model: 'm', messages })) {
+    // Drain the stream; assertions run inside fetch.
+  }
+  assert.equal(credentials.get('seen'), true)
 })

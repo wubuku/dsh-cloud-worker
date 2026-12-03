@@ -21,6 +21,7 @@
   "userId": "user-1",
   "projectId": "proj-001",
   "sessionId": "ags_xxx",
+  "turnId": "trn_xxx",
   "preset": "script_copilot",
   "provider": "cloud-proxy",
   "model": "public-model-id",
@@ -80,6 +81,9 @@
 ### 2.2 统一 LLM 代理（`LLM_PROXY_BASE_URL` 或 `delegatedAuth.llmProxyUrl`）
 
 - `POST /v1/chat/completions`（OpenAI 兼容 SSE 流式协议，携带 `Authorization: Bearer <llmToken>`）
+  - 必填回调绑定头：`X-Agent-Session-Id` 与 `X-Agent-Turn-Id`。
+  - 控制面用 `tenantId/userId + sessionId/turnId` 对 ACTIVE Agent Turn lease 做数据库对账；
+    mismatch、过期 lease 或缺失绑定头一律拒绝。共享 Worker Secret 只是传输层认证，不是授权依据。
 
 ### 2.3 云端只读 Skill 渐进式披露（`SKILLS_BASE_URL` 或 `delegatedAuth.skillsBaseUrl`）
 
