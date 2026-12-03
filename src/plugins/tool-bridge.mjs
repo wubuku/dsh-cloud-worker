@@ -51,7 +51,18 @@ export async function registerScopedMcpTools(agentCtx, options) {
         if (!auth?.mcpEndpoint || !auth?.mcpToken) {
           throw new Error('Missing active Turn delegated MCP credentials (fail-closed)')
         }
-        return callMcpTool(auth.mcpEndpoint, auth.mcpToken, rawTool.name, args, exec.signal, fetchImpl)
+        try {
+          return await callMcpTool(auth.mcpEndpoint, auth.mcpToken, rawTool.name, args, exec.signal, fetchImpl)
+        } catch (err) {
+          if (err?.status === 401 && typeof turnAuthRef?.refresh === 'function') {
+            await turnAuthRef.refresh()
+            const refreshed = turnAuthRef.current
+            if (refreshed?.mcpEndpoint && refreshed?.mcpToken) {
+              return await callMcpTool(refreshed.mcpEndpoint, refreshed.mcpToken, rawTool.name, args, exec.signal, fetchImpl)
+            }
+          }
+          throw err
+        }
       },
     })
     disposers.push(dispose)
@@ -211,7 +222,9 @@ async function callMcpTool(mcpEndpoint, mcpToken, toolName, args, signal, fetchI
     signal,
   })
   if (!res.ok) {
-    throw new Error(`MCP tools/call ${toolName} failed (${res.status}): ${await res.text()}`)
+    const error = new Error(`MCP tools/call ${toolName} failed (${res.status}): ${await res.text()}`)
+    error.status = res.status
+    throw error
   }
   const body = await res.json()
   if (body.error) {

@@ -371,6 +371,7 @@ export class OpenAiCompatibleProxyLlmAdapter extends LlmAdapter {
     this.fetchImpl = config.fetchImpl ?? globalThis.fetch
     this.turnCredentials = config.turnCredentials
     this.internalSecret = config.internalSecret ?? process.env.WORKER_INTERNAL_SECRET ?? ''
+    this.onUnauthorized = config.onUnauthorized
   }
 
   providerInfo(provider) {
@@ -389,7 +390,7 @@ export class OpenAiCompatibleProxyLlmAdapter extends LlmAdapter {
   }
 
   async *stream(options) {
-    const creds = this.turnCredentials.get(options.sessionId)
+    let creds = this.turnCredentials.get(options.sessionId)
     const baseUrl = (creds?.llmProxyUrl || this.defaultBaseUrl).replace(/\/+$/, '')
     if (!baseUrl) {
       throw new LlmError('cloud-proxy requires llmProxyUrl in turn delegatedAuth or LLM_PROXY_BASE_URL', 'INVALID_CREDENTIAL')
@@ -411,7 +412,7 @@ export class OpenAiCompatibleProxyLlmAdapter extends LlmAdapter {
         : {}),
     }
 
-    const res = await this.fetchImpl(`${baseUrl}/v1/chat/completions`, {
+    const send = () => this.fetchImpl(`${baseUrl}/v1/chat/completions`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -426,6 +427,13 @@ export class OpenAiCompatibleProxyLlmAdapter extends LlmAdapter {
       body: JSON.stringify(body),
       signal: options.signal,
     })
+
+    let res = await send()
+    if (res.status === 401 && typeof this.onUnauthorized === 'function') {
+      await this.onUnauthorized(options.sessionId)
+      creds = this.turnCredentials.get(options.sessionId)
+      res = await send()
+    }
 
     if (!res.ok) {
       const errBody = await res.text().catch(() => '')
@@ -504,8 +512,9 @@ export function apply(ctx, config = {}) {
     fetchImpl: config.fetchImpl,
     turnCredentials,
     internalSecret: config.internalSecret ?? process.env.WORKER_INTERNAL_SECRET ?? '',
+    onUnauthorized: config.onUnauthorized,
   })
   ctx.llm.registerAdapter(['cloud-demo', 'scenemill-demo'], demo)
   ctx.llm.registerAdapter(['cloud-proxy', 'scenemill-proxy'], proxy)
-  return { turnCredentials }
+  return { turnCredentials, proxy }
 }

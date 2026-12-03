@@ -306,6 +306,7 @@ export class CloudHttpWorker {
       const proposals = []
       let entry
       let wallClockTimer
+      let tokenRefreshCtl
       let wallClockTimedOut = false
       let mustEvictOnFinish = false
 
@@ -363,6 +364,7 @@ export class CloudHttpWorker {
           proposals.push(proposal)
           writeFrame({ type: 'approval_required', proposal })
         }
+        tokenRefreshCtl = this.#startTokenRefresh(entry, payload)
 
         clearTimeout(entry.evictTimer)
         entry.turnActive = true
@@ -430,11 +432,14 @@ export class CloudHttpWorker {
           }
         } finally {
           clearTimeout(wallClockTimer)
+          tokenRefreshCtl?.stop()
           offStream()
           offSessionEvent()
           if (entry) {
             entry.turnSink.current = undefined
             entry.turnAuth.current = undefined
+            entry.turnAuth.refresh = undefined
+            entry.refreshPromise = undefined
             entry.turnSkills.current = []
           }
         }
@@ -446,6 +451,14 @@ export class CloudHttpWorker {
             sessionId,
             code: 'LEASE_LOST',
             message: 'Session write lease was lost or renewal failed; Turn aborted to prevent split-brain',
+          })
+        } else if (entry.abortReason === 'auth_rejected') {
+          mustEvictOnFinish = true
+          writeFrame({
+            type: 'turn_error',
+            sessionId,
+            code: 'AUTH_REJECTED',
+            message: 'Delegated token refresh was rejected; Turn aborted',
           })
         } else {
           const finalReason = wallClockTimedOut
@@ -471,6 +484,7 @@ export class CloudHttpWorker {
         })
       } finally {
         clearTimeout(wallClockTimer)
+        tokenRefreshCtl?.stop()
         this.#inFlightTurns.delete(sessionId)
         this.#inFlightPromises.delete(sessionId)
         this.#activeTurns = Math.max(0, this.#activeTurns - 1)
@@ -491,6 +505,88 @@ export class CloudHttpWorker {
 
     this.#inFlightPromises.set(sessionId, turnExecution)
     await turnExecution
+  }
+
+  /** 供 LLM 代理在 401 时做一次按需兜底刷新。 */
+  async refreshTurnAuth(sessionId) {
+    const entry = this.#handles.get(sessionId)
+    if (entry?.turnAuth?.refresh) return entry.turnAuth.refresh()
+    return false
+  }
+
+  #startTokenRefresh(entry, payload) {
+    const auth = payload.delegatedAuth || {}
+    if (!auth.tokenRefreshUrl || !auth.tokenExpiresAt || !payload.turnId) return null
+    const state = { timer: undefined, stopped: false }
+
+    const refresh = async () => {
+      if (state.stopped) return false
+      if (entry.refreshPromise) return entry.refreshPromise
+      entry.refreshPromise = (async () => {
+        const current = entry.turnAuth.current
+        if (!current?.mcpToken) return false
+        const res = await this.fetchImpl(auth.tokenRefreshUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(this.internalSecret ? { 'X-Internal-Worker-Secret': this.internalSecret } : {}),
+            'X-Tenant-Id': payload.tenantId,
+            'X-Agent-Session-Id': entry.handle.id ?? payload.sessionId,
+            'X-Agent-Turn-Id': payload.turnId,
+            Authorization: `Bearer ${current.mcpToken}`,
+          },
+        })
+        if (res.status === 403 || res.status === 409) {
+          const error = new Error(`delegated token refresh rejected (${res.status})`)
+          error.code = 'AUTH_REJECTED'
+          error.status = res.status
+          throw error
+        }
+        if (!res.ok) {
+          throw new Error(`delegated token refresh failed (${res.status}): ${await res.text().catch(() => '')}`)
+        }
+        const data = await res.json()
+        if (!data?.token) throw new Error('delegated token refresh returned no token')
+        entry.turnAuth.current = {
+          ...entry.turnAuth.current,
+          mcpToken: data.token,
+          llmToken: data.token,
+          tokenExpiresAt: data.expiresAt,
+        }
+        const creds = this.turnCredentials?.get(payload.sessionId)
+        if (creds) {
+          this.turnCredentials.set(payload.sessionId, { ...creds, llmToken: data.token })
+        }
+        return true
+      })().finally(() => { entry.refreshPromise = undefined })
+      return entry.refreshPromise
+    }
+    entry.turnAuth.refresh = refresh
+
+    const schedule = () => {
+      if (state.stopped) return
+      const expiresAt = Date.parse(entry.turnAuth.current?.tokenExpiresAt || auth.tokenExpiresAt)
+      const delay = Math.max(1_000, expiresAt - Date.now() - 60_000)
+      state.timer = setTimeout(async () => {
+        try {
+          if (await refresh()) schedule()
+        } catch (err) {
+          state.stopped = true
+          if (err?.status === 403 || err?.status === 409 || err?.code === 'AUTH_REJECTED') {
+            entry.abortReason = 'auth_rejected'
+            entry.handle.agent.cancel({ kind: 'user', reason: 'Delegated token refresh was rejected' })
+          }
+        }
+      }, delay)
+      state.timer.unref?.()
+    }
+    schedule()
+    return {
+      stop() {
+        state.stopped = true
+        clearTimeout(state.timer)
+      },
+    }
   }
 
   async #ensureHandle(sessionId, opts) {
@@ -547,6 +643,7 @@ export class CloudHttpWorker {
       registerWorkspaceVfsTools(agentCtx, {
         sessionId,
         turnScopeRef: turnScope,
+        turnAuthRef: turnAuth,
         permissionMode: opts.permissionMode,
         vfsEnabled: Boolean(turnScope.current.vfsBaseUrl),
         internalSecret: this.internalSecret,

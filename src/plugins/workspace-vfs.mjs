@@ -50,6 +50,7 @@ export function registerWorkspaceVfsTools(agentCtx, options) {
   const {
     sessionId,
     turnScopeRef,
+    turnAuthRef,
     permissionMode,
     vfsEnabled = true,
     internalSecret,
@@ -92,7 +93,7 @@ export function registerWorkspaceVfsTools(agentCtx, options) {
           throw new Error('Invalid VFS glob pattern (fail-closed)')
         }
         const scope = turnScopeRef?.current
-        const res = await fetchImpl(
+        const send = () => fetchImpl(
           `${baseUrl()}/sessions/${encodeURIComponent(sessionId)}/vfs/${operation}`,
           {
             method: 'POST',
@@ -106,6 +107,11 @@ export function registerWorkspaceVfsTools(agentCtx, options) {
             signal: exec?.signal,
           },
         )
+        let res = await send()
+        if (res.status === 401 && typeof turnAuthRef?.refresh === 'function') {
+          await turnAuthRef.refresh()
+          res = await send()
+        }
         if (!res.ok) {
           throw new Error(`vfs_${operation} failed (${res.status}): ${await res.text()}`)
         }

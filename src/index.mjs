@@ -103,6 +103,9 @@ export async function startCloudWorker(options = {}) {
     turnCredentials: llmState?.turnCredentials,
     fetchImpl: options.fetchImpl,
   })
+  if (llmState?.proxy) {
+    llmState.proxy.onUnauthorized = (sessionId) => worker.refreshTurnAuth(sessionId)
+  }
   const address = await worker.start()
   return { ctx, worker, address, persistence }
 }
