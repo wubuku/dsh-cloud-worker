@@ -91,6 +91,8 @@ export class CloudHttpWorker {
     this.persistence = config.persistence
     this.turnCredentials = config.turnCredentials
     this.fetchImpl = config.fetchImpl ?? globalThis.fetch
+    this.tokenRefreshLeadMs = config.tokenRefreshLeadMs ?? 60_000
+    this.minRefreshDelayMs = config.minRefreshDelayMs ?? 1_000
 
     this.persistence?.setOwnershipAbortHandler?.((sessionId, reason) => {
       this.#handleOwnershipAbort(sessionId, reason)
@@ -537,6 +539,12 @@ export class CloudHttpWorker {
           },
         })
         if (res.status === 403 || res.status === 409) {
+          // Abort immediately for BOTH the timer path and the 401 on-demand
+          // refreshTurnAuth path before the rejection propagates.
+          state.stopped = true
+          clearTimeout(state.timer)
+          entry.abortReason = 'auth_rejected'
+          entry.handle?.agent?.cancel?.({ kind: 'user', reason: 'Delegated token refresh was rejected' })
           const error = new Error(`delegated token refresh rejected (${res.status})`)
           error.code = 'AUTH_REJECTED'
           error.status = res.status
@@ -567,16 +575,14 @@ export class CloudHttpWorker {
       if (state.stopped) return
       const expiresAt = Date.parse(entry.turnAuth.current?.tokenExpiresAt || auth.tokenExpiresAt)
       if (!Number.isFinite(expiresAt)) return
-      const delay = Math.max(1_000, expiresAt - Date.now() - 60_000)
+      const delay = Math.max(this.minRefreshDelayMs, expiresAt - Date.now() - this.tokenRefreshLeadMs)
       state.timer = setTimeout(async () => {
         try {
           if (await refresh()) schedule()
-        } catch (err) {
+        } catch {
+          // refresh() already aborted the turn on 403/409; just stop rescheduling.
           state.stopped = true
-          if (err?.status === 403 || err?.status === 409 || err?.code === 'AUTH_REJECTED') {
-            entry.abortReason = 'auth_rejected'
-            entry.handle.agent.cancel({ kind: 'user', reason: 'Delegated token refresh was rejected' })
-          }
+          clearTimeout(state.timer)
         }
       }, delay)
       state.timer.unref?.()

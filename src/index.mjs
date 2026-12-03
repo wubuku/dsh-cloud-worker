@@ -99,6 +99,8 @@ export async function startCloudWorker(options = {}) {
     skillsBaseUrl: options.skillsBaseUrl ?? process.env.SKILLS_BASE_URL,
     vfsBaseUrl: options.vfsBaseUrl ?? process.env.VFS_BASE_URL,
     mcpToolPrefix: options.mcpToolPrefix ?? process.env.MCP_TOOL_PREFIX ?? 'scenemill',
+    tokenRefreshLeadMs: options.tokenRefreshLeadMs,
+    minRefreshDelayMs: options.minRefreshDelayMs,
     persistence,
     turnCredentials: llmState?.turnCredentials,
     fetchImpl: options.fetchImpl,
