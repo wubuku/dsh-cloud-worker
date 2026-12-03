@@ -29,6 +29,12 @@ test('workspace path and read-only tool subset fail closed', () => {
     'ls', 'stat', 'read', 'glob', 'grep', 'savepoint', 'undo-preview',
   ])
   assert.match(formatWorkspaceReminder(true), /retain its path/)
+  assert.match(formatWorkspaceReminder(true), /\/session\/plan\.md/)
+  assert.match(formatWorkspaceReminder(true), /\/session\/offload/)
+  assert.match(formatWorkspaceReminder(true, {
+    planPaths: ['/session/custom-plan.md'],
+    offloadRoot: '/session/custom-offload',
+  }), /custom-plan\.md/)
   assert.equal(formatWorkspaceReminder(false), '')
 })
 
@@ -61,6 +67,11 @@ test('workspace plugin sends structured VFS calls and hides write tools in read-
     () => agentCtx.registered.get('vfs_read').execute({ path: '/context/a.md' }, {}),
     /Invalid \/workspace path/,
   )
+  await assert.rejects(
+    () => agentCtx.registered.get('vfs_read').execute({ path: '/session/../secret' }, {}),
+    /Invalid \/workspace path/,
+  )
+  assert.equal(isSafeVfsPath('/session/plan.md'), true)
   await assert.rejects(
     () => agentCtx.registered.get('vfs_grep').execute({ query: 'x', path: '/workspace/../secret' }, {}),
     /Invalid \/workspace path/,

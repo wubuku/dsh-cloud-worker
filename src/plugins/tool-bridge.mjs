@@ -166,16 +166,24 @@ async function discoverMcpTools(mcpEndpoint, mcpToken, allowedDomains, fetchImpl
     headers['X-Allowed-Domains'] = allowedDomains.join(',')
     headers['X-SceneMill-Allowed-Domains'] = allowedDomains.join(',')
   }
-  const res = await fetchImpl(mcpEndpoint, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      jsonrpc: '2.0',
-      id: `list_${randomUUID().slice(0, 8)}`,
-      method: 'tools/list',
-      params: {},
-    }),
-  })
+  let res
+  try {
+    res = await fetchImpl(mcpEndpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: `list_${randomUUID().slice(0, 8)}`,
+        method: 'tools/list',
+        params: {},
+      }),
+    })
+  } catch (error) {
+    const cause = error?.cause?.code ? ` (${error.cause.code})` : ''
+    throw new Error(`MCP tools/list transport failed${cause}: ${error?.message ?? String(error)}`, {
+      cause: error,
+    })
+  }
   if (!res.ok) {
     throw new Error(`MCP tools/list failed (${res.status}): ${await res.text()}`)
   }

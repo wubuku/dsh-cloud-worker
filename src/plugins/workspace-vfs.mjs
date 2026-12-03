@@ -10,7 +10,7 @@ const SAFE_OP = /^(ls|stat|read|write|edit|mkdir|mv|delete|glob|grep|savepoint|u
 
 export function isSafeVfsPath(path) {
   if (typeof path !== 'string' || path.length === 0 || path.length > 512) return false
-  if (!path.startsWith('/workspace')) return false
+  if (!path.startsWith('/workspace') && !path.startsWith('/session')) return false
   if (path.includes('\\') || path.includes('\0')) return false
   return !path.split('/').some((segment) => segment === '..' || segment === '.')
 }
@@ -21,12 +21,18 @@ export function readOnlyVfsOps(permissionMode) {
   return [...all, 'write', 'edit', 'mkdir', 'mv', 'delete', 'undo-apply']
 }
 
-export function formatWorkspaceReminder(vfsEnabled) {
+export function formatWorkspaceReminder(vfsEnabled, guidance = null) {
   if (!vfsEnabled) return ''
+  const planPaths = Array.isArray(guidance?.planPaths) && guidance.planPaths.length > 0
+    ? guidance.planPaths
+    : ['/session/plan.md', '/session/progress.md']
+  const offloadRoot = guidance?.offloadRoot || '/session/offload'
   return [
     '<virtual_workspace>',
     'Project truth is under `/context` (read-only). Long-lived drafts live under `/workspace`.',
     'Published platform skills live under `/skills/platform` (read-only).',
+    `Session-private state lives under \`/session\` (read-only in READ_ONLY sessions). Keep the durable task checklist in ${planPaths.join(' and ')} and put oversized tool output under \`${offloadRoot}\`.`,
+    'After a long pause, eviction, or context compaction, read `/session/plan.md` before continuing and resume from its checklist.',
     'When a long draft has been written to `/workspace`, retain its path and a short summary in conversation instead of repeating the full body.',
     '</virtual_workspace>',
   ].join('\n')

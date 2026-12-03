@@ -31,6 +31,24 @@ export const name = 'dsh-cloud-http-worker'
 const DEFAULT_MAX_BODY_BYTES = 1_048_576 // 1 MiB
 const DEFAULT_GRACEFUL_SHUTDOWN_MS = 25_000
 
+function describeErrorChain(error) {
+  const parts = []
+  const seen = new Set()
+  let current = error
+  while (current && !seen.has(current) && parts.length < 4) {
+    seen.add(current)
+    if (current instanceof Error) {
+      const code = typeof current.code === 'string' ? ` [${current.code}]` : ''
+      parts.push(`${current.name}: ${current.message}${code}`)
+      current = current.cause
+    } else {
+      parts.push(String(current))
+      break
+    }
+  }
+  return parts.join(' <- ')
+}
+
 class PayloadTooLargeError extends Error {
   constructor(limitBytes) {
     super(`Request body exceeds limit (${limitBytes} bytes)`)
@@ -337,6 +355,7 @@ export class CloudHttpWorker {
           requestId: payload.requestId,
           skillsBaseUrl: payload.delegatedAuth?.skillsBaseUrl || this.skillsBaseUrl,
           vfsBaseUrl: payload.delegatedAuth?.vfsBaseUrl || this.vfsBaseUrl,
+          workspaceTaskGuidance: payload.workspaceTaskGuidance,
         }
         entry.turnSink.current = (proposal) => {
           proposals.push(proposal)
@@ -390,7 +409,8 @@ export class CloudHttpWorker {
 
         const skillsReminder = formatAvailableSkillsReminder(entry.turnSkills.current)
         const workspaceReminder = formatWorkspaceReminder(
-          Boolean(entry.turnScope.current.vfsBaseUrl))
+          Boolean(entry.turnScope.current.vfsBaseUrl),
+          entry.turnScope.current.workspaceTaskGuidance)
         const promptText = payload.prompt?.text ?? ''
         const combinedText = [workspaceReminder, skillsReminder, promptText]
           .filter(Boolean).join('\n\n')
@@ -439,11 +459,13 @@ export class CloudHttpWorker {
           })
         }
       } catch (err) {
+        const diagnostic = describeErrorChain(err)
+        console.error(`[dsh-cloud-worker] turn failed session=${sessionId}: ${diagnostic}`)
         writeFrame({
           type: 'turn_error',
           sessionId,
           code: err?.code ?? 'WORKER_ERROR',
-          message: err?.message ?? String(err),
+          message: diagnostic,
         })
       } finally {
         clearTimeout(wallClockTimer)
