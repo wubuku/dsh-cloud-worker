@@ -83,7 +83,7 @@ export class ScriptedDemoLlmAdapter extends LlmAdapter {
     const journeyMarker = messages
       .filter((message) => message?.role === 'user')
       .map((message) => extractLastUserText([message]))
-      .find((text) => /\[(anti-drift|context-journey|skills-journey):[^\]]+\]/.test(text))
+      .findLast((text) => /\[(anti-drift|context-journey|skills-journey):[^\]]+\]/.test(text))
       ?.match(/\[(anti-drift|context-journey|skills-journey):([^\]]+)\]/)
 
     // Deterministic slow-turn hook for cancel / wall-clock / lease-renew tests
@@ -94,8 +94,7 @@ export class ScriptedDemoLlmAdapter extends LlmAdapter {
     }
 
     // Deterministic read-only Skill progressive-disclosure hooks for offline tests
-    if (!hasToolResult || journeyMarker?.[1] === 'context-journey'
-        || journeyMarker?.[1] === 'skills-journey') {
+    if (!hasToolResult || journeyMarker) {
       const planWriteMatch = lastUserText.match(/\[vfs-plan:([A-Za-z0-9._:-]+)\]/)
       if (planWriteMatch) {
         const callId = `call_${randomUUID().slice(0, 8)}`
@@ -134,7 +133,7 @@ export class ScriptedDemoLlmAdapter extends LlmAdapter {
       // Wave 6 Journey 1: persist the canonical five-episode bible on every
       // editing round. The marker carries the round number, so the resulting
       // VFS versions provide a deterministic audit trail without media calls.
-      const antiDrift = journeyMarker?.[1] === 'anti-drift'
+      const antiDrift = journeyMarker?.[1] === 'anti-drift' && !hasToolResult
         ? journeyMarker[2].match(/^([A-Za-z0-9._:-]+):round=(\d+)$/)
         : null
       if (antiDrift) {
@@ -236,7 +235,7 @@ export class ScriptedDemoLlmAdapter extends LlmAdapter {
           return
         }
         if (toolText.includes('"path":"/workspace/.skills/') && toolText.includes('"name"')) {
-          const entry = toolText.match(/"path":"(\/workspace\/\.skills\/[^"]+)"/)
+          const entry = toolText.match(/"path":"(\/workspace\/\.skills\/[^"*]+)"/)
           if (entry) {
             yield* this.toolCall('vfs_read', { path: entry[1] }, {
               inputTokens: 34, outputTokens: 10, totalTokens: 44,

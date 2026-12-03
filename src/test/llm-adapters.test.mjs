@@ -38,6 +38,7 @@ test('deterministic journeys drive anti-drift, narrow context edit, and layered 
   })
 
   const antiDrift = await firstToolCall(adapter, [
+    user('[anti-drift:vfs-e2e:round=1] 更新五集设定圣经'),
     user('[anti-drift:vfs-e2e:round=20] 更新五集设定圣经'),
   ])
   assert.equal(antiDrift.toolBlock.name, 'vfs_write')
@@ -93,7 +94,7 @@ test('deterministic journeys drive anti-drift, narrow context edit, and layered 
 
   const projectRead = await firstToolCall(adapter, [
     user('[skills-journey:vfs-hot-skill] 分层检索技能'),
-    tool('{"pattern":"/workspace/.skills/**","entries":[{"path":"/workspace/.skills/vfs-hot-skill.md","name":"vfs-hot-skill.md","type":"FILE"}]}'),
+    tool('{"path":"/workspace/.skills/**","entries":[{"path":"/workspace/.skills/vfs-hot-skill.md","name":"vfs-hot-skill.md","type":"FILE"}]}'),
   ])
   assert.equal(projectRead.toolBlock.name, 'vfs_read')
   assert.equal(JSON.parse(projectRead.toolBlock.arguments).path, '/workspace/.skills/vfs-hot-skill.md')
