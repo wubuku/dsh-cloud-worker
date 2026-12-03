@@ -2,21 +2,29 @@
  * Host-neutral Virtual Workspace VFS bridge (`dsh-cloud-workspace-vfs`).
  *
  * The control plane owns identity, tenancy and project access. This plugin only
- * exposes the authorized `/workspace` operation surface to the model and forwards
- * structured JSON to the control-plane bridge. It never accepts shell commands.
+ * exposes authorized read-only mounts plus writable `/workspace` and `/session`
+ * operations to the model and forwards structured JSON to the control-plane
+ * bridge. It never accepts shell commands.
  */
 
-const SAFE_OP = /^(ls|stat|read|write|edit|mkdir|mv|delete|glob|grep|savepoint|undo-preview|undo-apply)$/
+const READABLE_ROOTS = ['/workspace', '/session', '/context', '/skills/platform']
+const WRITABLE_ROOTS = ['/workspace', '/session']
+const READ_ONLY_OPS = new Set(['ls', 'stat', 'read', 'glob', 'grep', 'savepoint', 'undo-preview'])
 
-export function isSafeVfsPath(path) {
+function underRoot(path, root) {
+  return path === root || path.startsWith(root + '/')
+}
+
+export function isSafeVfsPath(path, operation = 'read') {
   if (typeof path !== 'string' || path.length === 0 || path.length > 512) return false
-  if (!path.startsWith('/workspace') && !path.startsWith('/session')) return false
   if (path.includes('\\') || path.includes('\0')) return false
-  return !path.split('/').some((segment) => segment === '..' || segment === '.')
+  if (path.split('/').some((segment) => segment === '..' || segment === '.')) return false
+  const roots = READ_ONLY_OPS.has(operation) ? READABLE_ROOTS : WRITABLE_ROOTS
+  return roots.some((root) => underRoot(path, root))
 }
 
 export function readOnlyVfsOps(permissionMode) {
-  const all = ['ls', 'stat', 'read', 'glob', 'grep', 'savepoint', 'undo-preview']
+  const all = [...READ_ONLY_OPS]
   if (String(permissionMode).toLowerCase() === 'read_only') return all
   return [...all, 'write', 'edit', 'mkdir', 'mv', 'delete', 'undo-apply']
 }
@@ -71,10 +79,17 @@ export function registerWorkspaceVfsTools(agentCtx, options) {
       isConcurrencySafe() { return operation === 'ls' || operation === 'stat' || operation === 'read' || operation === 'glob' || operation === 'grep' || operation === 'undo-preview' },
       async execute(args, exec) {
         for (const key of pathArgs) {
-          if (!isSafeVfsPath(args[key])) throw new Error(`Invalid /workspace path for ${key} (fail-closed)`)
+          if (!isSafeVfsPath(args[key], operation)) {
+            throw new Error(`Invalid VFS path for ${key} (fail-closed)`)
+          }
         }
-        if (operation === 'grep' && args.path != null && !isSafeVfsPath(args.path)) {
-          throw new Error('Invalid /workspace path for path (fail-closed)')
+        if (operation === 'grep' && args.path != null && !isSafeVfsPath(args.path, operation)) {
+          throw new Error('Invalid VFS path for path (fail-closed)')
+        }
+        if (operation === 'glob' && args.pattern != null
+            && args.pattern !== '/**' && !args.pattern.startsWith('/**/')
+            && !READABLE_ROOTS.some((root) => underRoot(args.pattern, root))) {
+          throw new Error('Invalid VFS glob pattern (fail-closed)')
         }
         const scope = turnScopeRef?.current
         const res = await fetchImpl(
@@ -101,13 +116,13 @@ export function registerWorkspaceVfsTools(agentCtx, options) {
   }
 
   const disposers = [
-    register('vfs_ls', 'List one directory in the project virtual workspace.', {
+    register('vfs_ls', 'List one authorized directory in /workspace, /session, /context, or /skills/platform.', {
       type: 'object', required: ['path'], properties: { path: { type: 'string' }, limit: { type: 'integer' } },
     }, 'ls', ['path']),
-    register('vfs_stat', 'Read metadata for one file or directory in /workspace.', {
+    register('vfs_stat', 'Read metadata for one authorized VFS file or directory.', {
       type: 'object', required: ['path'], properties: { path: { type: 'string' } },
     }, 'stat', ['path']),
-    register('vfs_read', 'Read a line slice from one /workspace file.', {
+    register('vfs_read', 'Read a line slice from one authorized VFS file.', {
       type: 'object', required: ['path'], properties: {
         path: { type: 'string' }, startLine: { type: 'integer' }, endLine: { type: 'integer' },
       },
@@ -139,12 +154,12 @@ export function registerWorkspaceVfsTools(agentCtx, options) {
         path: { type: 'string' }, recursive: { type: 'boolean' },
       },
     }, 'delete', ['path']),
-    register('vfs_glob', 'Glob files under /workspace with a safe relative pattern.', {
+    register('vfs_glob', 'Glob authorized VFS files with a safe pattern.', {
       type: 'object', required: ['pattern'], properties: {
         pattern: { type: 'string' }, limit: { type: 'integer' },
       },
     }, 'glob', []),
-    register('vfs_grep', 'Search text across /workspace or one subtree.', {
+    register('vfs_grep', 'Search text across authorized VFS mounts or one subtree.', {
       type: 'object', required: ['query'], properties: {
         query: { type: 'string' }, path: { type: 'string' },
         regex: { type: 'boolean' }, ignoreCase: { type: 'boolean' }, limit: { type: 'integer' },

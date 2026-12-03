@@ -22,7 +22,10 @@ function createFakeAgentCtx() {
 
 test('workspace path and read-only tool subset fail closed', () => {
   assert.equal(isSafeVfsPath('/workspace/a.md'), true)
-  assert.equal(isSafeVfsPath('/context/a.md'), false)
+  assert.equal(isSafeVfsPath('/context/a.md'), true)
+  assert.equal(isSafeVfsPath('/context/a.md', 'write'), false)
+  assert.equal(isSafeVfsPath('/skills/platform/a.md'), true)
+  assert.equal(isSafeVfsPath('/skills/platform/a.md', 'edit'), false)
   assert.equal(isSafeVfsPath('/workspace/../secret'), false)
   assert.equal(isSafeVfsPath('/workspace\\secret'), false)
   assert.deepEqual(readOnlyVfsOps('READ_ONLY'), [
@@ -63,18 +66,18 @@ test('workspace plugin sends structured VFS calls and hides write tools in read-
   assert.match(calls[0].url, /\/sessions\/ags_1\/vfs\/read$/)
   assert.equal(calls[0].init.headers['X-Tenant-Id'], 't1')
 
-  await assert.rejects(
-    () => agentCtx.registered.get('vfs_read').execute({ path: '/context/a.md' }, {}),
-    /Invalid \/workspace path/,
-  )
+  await agentCtx.registered.get('vfs_read').execute({ path: '/context/a.md' }, {})
+  assert.equal(calls[1].init.body.includes('/context/a.md'), true)
+  await agentCtx.registered.get('vfs_read').execute({ path: '/skills/platform/skill.md' }, {})
+  assert.equal(calls[2].init.body.includes('/skills/platform/skill.md'), true)
   await assert.rejects(
     () => agentCtx.registered.get('vfs_read').execute({ path: '/session/../secret' }, {}),
-    /Invalid \/workspace path/,
+    /Invalid VFS path/,
   )
   assert.equal(isSafeVfsPath('/session/plan.md'), true)
   await assert.rejects(
     () => agentCtx.registered.get('vfs_grep').execute({ query: 'x', path: '/workspace/../secret' }, {}),
-    /Invalid \/workspace path/,
+    /Invalid VFS path/,
   )
   dispose()
   assert.equal(agentCtx.registered.size, 0)
