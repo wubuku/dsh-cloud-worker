@@ -133,6 +133,17 @@ test('workspace plugin sends structured VFS calls and hides write tools in read-
   assert.equal(isSafeVfsGlobPattern('/session/../workspace/**'), false)
   assert.equal(isSafeVfsGlobPattern('../workspace/**'), false)
   assert.equal(isSafeVfsGlobPattern('/session\\secret/**'), false)
+  assert.equal(isSafeVfsGlobPattern('/session/./**'), false)
+  assert.equal(isSafeVfsGlobPattern('/session/\u0000/**'), false)
+  assert.equal(isSafeVfsGlobPattern('session/**'), false)
+  await assert.rejects(
+    () => agentCtx.registered.get('vfs_glob').execute({ pattern: '/session/./**' }, {}),
+    /Invalid VFS glob pattern/,
+  )
+  await assert.rejects(
+    () => agentCtx.registered.get('vfs_glob').execute({ pattern: 'session/**' }, {}),
+    /Invalid VFS glob pattern/,
+  )
   await assert.rejects(
     () => agentCtx.registered.get('vfs_glob').execute({ pattern: '/session/../workspace/**' }, {}),
     /Invalid VFS glob pattern/,
