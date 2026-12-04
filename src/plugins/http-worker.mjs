@@ -31,6 +31,7 @@ export const name = 'dsh-cloud-http-worker'
 const DEFAULT_MAX_BODY_BYTES = 1_048_576 // 1 MiB
 const DEFAULT_GRACEFUL_SHUTDOWN_MS = 25_000
 const DEFAULT_TOKEN_REFRESH_TIMEOUT_MS = 15_000
+const MAX_TOKEN_REFRESH_BODY_BYTES = 1_048_576
 /** setTimeout delays beyond 2^31-1 ms fire immediately in Node; clamp so a bogus expiry can never spin. */
 const MAX_TIMER_DELAY_MS = 2 ** 31 - 1
 /** Upper bound of the exponential backoff between rolling-refresh retries. */
@@ -554,17 +555,22 @@ export class CloudHttpWorker {
     const refresh = async () => {
       if (state.stopped) return false
       if (entry.refreshPromise) return entry.refreshPromise
+      const controller = new AbortController()
+      state.controller = controller
+      if (state.stopped) {
+        if (state.controller === controller) state.controller = undefined
+        return false
+      }
+      const timeoutTimer = setTimeout(
+        () => controller.abort(new Error(`delegated token refresh timed out after ${this.tokenRefreshTimeoutMs}ms`)),
+        this.tokenRefreshTimeoutMs,
+      )
+      timeoutTimer.unref?.()
       const attempt = (async () => {
         const current = entry.turnAuth.current
         if (!current?.mcpToken) return false
-        const controller = new AbortController()
-        state.controller = controller
-        const timeoutTimer = setTimeout(
-          () => controller.abort(new Error(`delegated token refresh timed out after ${this.tokenRefreshTimeoutMs}ms`)),
-          this.tokenRefreshTimeoutMs,
-        )
-        timeoutTimer.unref?.()
         try {
+          controller.signal.throwIfAborted()
           const res = await this.fetchImpl(auth.tokenRefreshUrl, {
             method: 'POST',
             headers: {
@@ -577,14 +583,33 @@ export class CloudHttpWorker {
             },
             signal: controller.signal,
           })
-          // The abort deadline covers headers AND body: a control plane that returns the
-          // status line and then stalls the body must not wedge renewal for a slow Turn.
-          return await readRefreshResponse(res)
+          const response = await readRefreshResponse(res, controller.signal)
+          if (response.status !== 200) return response
+
+          let data
+          try {
+            data = JSON.parse(response.body)
+          } catch {
+            throw new Error('delegated token refresh returned a non-JSON body')
+          }
+          if (!data?.token) throw new Error('delegated token refresh returned no token')
+          const expiresAt = Date.parse(data.expiresAt ?? '')
+          // A token that expires within one scheduling interval cannot be renewed usefully:
+          // accepting it would overwrite `current` and clamp every subsequent refresh to
+          // minRefreshDelayMs, rotating tokens in a high-frequency loop. Require a finite,
+          // strictly future window with at least one full refresh interval available.
+          const minimumValidityMs = Math.max(1, this.minRefreshDelayMs + this.tokenRefreshLeadMs)
+          if (!Number.isFinite(expiresAt) || expiresAt - Date.now() < minimumValidityMs) {
+            throw new Error('delegated token refresh returned an invalid, expired, or too-short expiresAt')
+          }
+          controller.signal.throwIfAborted()
+          return { status: response.status, data }
         } catch (error) {
           // Aborted by stop() after the Turn ended: nothing left to renew for this Turn.
           if (state.stopped) return false
           throw error
         } finally {
+          // Keep the deadline armed through response-body consumption and JSON validation.
           clearTimeout(timeoutTimer)
           if (state.controller === controller) state.controller = undefined
         }
@@ -611,20 +636,7 @@ export class CloudHttpWorker {
           if (response.status !== 200) {
             throw new Error(`delegated token refresh failed (${response.status}): ${response.body}`)
           }
-          let data
-          try {
-            data = JSON.parse(response.body)
-          } catch {
-            throw new Error('delegated token refresh returned a non-JSON body')
-          }
-          if (!data?.token) throw new Error('delegated token refresh returned no token')
-          const expiresAt = Date.parse(data.expiresAt ?? '')
-          // A renewed token must actually extend the validity window. Accepting an already
-          // expired/invalid expiry would make schedule() clamp to minRefreshDelayMs and hammer
-          // the control plane once per second for the rest of the Turn.
-          if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
-            throw new Error('delegated token refresh returned an invalid or already expired expiresAt')
-          }
+          const { data } = response
           entry.turnAuth.current = {
             ...entry.turnAuth.current,
             mcpToken: data.token,
@@ -841,14 +853,92 @@ function readJsonBody(req, maxBytes = DEFAULT_MAX_BODY_BYTES) {
  * Bounding only `fetch()` would leave a stalled response body able to wedge the
  * single-flight refresh promise indefinitely.
  */
-async function readRefreshResponse(res) {
+async function readRefreshResponse(res, signal) {
   if (res.status === 403 || res.status === 409) {
-    await res.body?.cancel?.().catch?.(() => {})
+    await cancelResponseBody(res, signal)
     return { status: res.status, body: '' }
   }
   if (!res.ok) {
-    const text = await res.text().catch(() => '')
+    const text = await readResponseText(res, signal).catch((error) => {
+      if (signal?.aborted) throw signal.reason ?? error
+      return ''
+    })
     return { status: res.status, body: text.slice(0, 500) }
   }
-  return { status: res.status, body: await res.text() }
+  return { status: res.status, body: await readResponseText(res, signal) }
+}
+
+async function cancelResponseBody(res, signal) {
+  const body = res.body
+  if (!body) return
+  try {
+    await waitForWithAbort(body.cancel(), signal)
+  } catch (error) {
+    if (signal?.aborted) throw signal.reason ?? error
+    // Some WHATWG implementations expose an already-disturbed body. Its underlying
+    // connection is then already released, so there is nothing further to cancel.
+  }
+}
+
+async function readResponseText(res, signal) {
+  if (!res.body) return res.text()
+  const reader = res.body.getReader()
+  const chunks = []
+  let totalBytes = 0
+  try {
+    while (true) {
+      signal?.throwIfAborted()
+      const { done, value } = await readStreamChunk(reader, signal)
+      if (done) break
+      chunks.push(value)
+      totalBytes += value.byteLength
+      if (totalBytes > MAX_TOKEN_REFRESH_BODY_BYTES) {
+        throw new Error('delegated token refresh response body exceeds 1 MiB')
+      }
+    }
+    return Buffer.concat(chunks, totalBytes).toString('utf8')
+  } finally {
+    reader.releaseLock()
+  }
+}
+
+function waitForWithAbort(promise, signal) {
+  if (!signal) return promise
+  signal.throwIfAborted()
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(error)
+      },
+    )
+  })
+}
+
+function readStreamChunk(reader, signal) {
+  if (!signal) return reader.read()
+  signal.throwIfAborted()
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      reader.cancel(signal.reason).catch(() => {})
+      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    reader.read().then(
+      (result) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(result)
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(error)
+      },
+    )
+  })
 }

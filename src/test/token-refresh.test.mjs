@@ -68,6 +68,7 @@ function createInMemoryControlPlaneGateway(options = {}) {
   const llmProxyHeadersSeen = []
   const tokenRefreshCalls = []
   const tokenRefreshAborts = []
+  const tokenRefreshBodiesCancelled = []
   let tokenSeq = 0
   let renewCalls = 0
 
@@ -95,6 +96,18 @@ function createInMemoryControlPlaneGateway(options = {}) {
           },
         })
         return new Response(body, { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (options.tokenRefreshRejectedBodyHang) {
+        const status = options.tokenRefreshRejectedBodyHang
+        const body = new ReadableStream({
+          cancel() {
+            tokenRefreshBodiesCancelled.push(status)
+          },
+        })
+        return new Response(body, {
+          status,
+          headers: { 'Content-Type': 'application/json' },
+        })
       }
       const rawStatus = options.tokenRefreshStatus ?? 200
       const status = typeof rawStatus === 'function'
@@ -272,6 +285,7 @@ function createInMemoryControlPlaneGateway(options = {}) {
     llmProxyHeadersSeen,
     tokenRefreshCalls,
     tokenRefreshAborts,
+    tokenRefreshBodiesCancelled,
     getRenewCalls: () => renewCalls,
   }
 }
@@ -846,5 +860,136 @@ test('refresh responses with a past expiry are rejected and backed off instead o
   } finally {
     await worker.drainAndClose()
     await ctx.fiber.dispose()
+  }
+})
+
+test('continuous invalid refresh expiries back off without replacing the current token', { timeout: 8000 }, async () => {
+  const invalidExpiries = [
+    () => 'NaN',
+    () => new Date(Date.now() - 1_000).toISOString(),
+    () => new Date(Date.now() + 1).toISOString(),
+  ]
+
+  for (const [index, tokenRefreshExpiresAt] of invalidExpiries.entries()) {
+    const gateway = createInMemoryControlPlaneGateway({ tokenRefreshExpiresAt })
+    const auth = 'local-test-auth'
+    const { ctx, worker, address } = await startTokenWorker({
+      port: 0,
+      host: 'localhost',
+      internalSecret: auth,
+      idleEvictMs: 10_000,
+      persistenceBaseUrl: 'http://mock-cp.local/internal/v1/persistence',
+      fetchImpl: gateway.mockFetch,
+      tokenRefreshLeadMs: 0,
+      minRefreshDelayMs: 50,
+    })
+    try {
+      const res = await postTurn(`http://localhost:${address.port}`, auth, turnBody(
+        `sess-invalid-refresh-${index}`,
+        '[delay:500][force-tool] 慢速任务',
+        {
+          mcpToken: 'initial-token',
+          tokenRefreshUrl: REFRESH_URL,
+          tokenExpiresAt: new Date(Date.now() - 1_000).toISOString(),
+        },
+      ))
+      const frames = await readNdjson(res)
+      assert.ok(frames.some((f) => f.type === 'turn_ended'), JSON.stringify(frames))
+
+      // minRefreshDelayMs=50, so accepting a 1ms TTL would rotate every 50ms (about 10
+      // calls before the first LLM round ends). Backoff stays sparse by comparison.
+      assert.ok(
+        gateway.tokenRefreshCalls.length <= 4,
+        `invalid expiries must back off instead of spinning: ${gateway.tokenRefreshCalls.length} calls`,
+      )
+      assert.ok(gateway.tokenRefreshCalls.length >= 1)
+      assert.ok(gateway.mcpAuthTokensSeen.length >= 1)
+      assert.ok(
+        gateway.mcpAuthTokensSeen.every((value) => value === 'Bearer initial-token'),
+        `invalid expiries must never overwrite the current token: ${JSON.stringify(gateway.mcpAuthTokensSeen)}`,
+      )
+    } finally {
+      await worker.drainAndClose()
+      await ctx.fiber.dispose()
+    }
+  }
+})
+
+test('refresh response with 200 headers but a stalled body settles by timeout', { timeout: 8000 }, async () => {
+  const gateway = createInMemoryControlPlaneGateway({ tokenRefreshBodyHang: true })
+  const auth = 'local-test-auth'
+  const { ctx, worker, address } = await startTokenWorker({
+    port: 0,
+    host: 'localhost',
+    internalSecret: auth,
+    idleEvictMs: 10_000,
+    persistenceBaseUrl: 'http://mock-cp.local/internal/v1/persistence',
+    fetchImpl: gateway.mockFetch,
+    tokenRefreshLeadMs: 0,
+    minRefreshDelayMs: 100,
+    tokenRefreshTimeoutMs: 50,
+  })
+  try {
+    const startedAt = Date.now()
+    const res = await postTurn(`http://localhost:${address.port}`, auth, turnBody(
+      'sess-body-timeout-settles',
+      '[delay:250] 慢速任务',
+      { tokenRefreshUrl: REFRESH_URL, tokenExpiresAt: new Date(Date.now() - 1_000).toISOString() },
+    ))
+    const frames = await readNdjson(res)
+    const elapsedMs = Date.now() - startedAt
+
+    assert.ok(frames.some((f) => f.type === 'turn_ended'), JSON.stringify(frames))
+    assert.ok(elapsedMs < 2_000, `the stalled body must not hold the Turn open: ${elapsedMs}ms`)
+    assert.ok(gateway.tokenRefreshCalls.length >= 1)
+    assert.equal(
+      gateway.tokenRefreshAborts.length,
+      gateway.tokenRefreshCalls.length,
+      'the deadline must remain armed until the response body settles',
+    )
+    assert.ok(
+      gateway.mcpAuthTokensSeen.every((value) => value === 'Bearer initial-token'),
+      'a body that never completes must never commit a token',
+    )
+  } finally {
+    await worker.drainAndClose()
+    await ctx.fiber.dispose()
+  }
+})
+
+test('403 and 409 refresh bodies are cancelled promptly', { timeout: 8000 }, async () => {
+  for (const status of [403, 409]) {
+    const gateway = createInMemoryControlPlaneGateway({ tokenRefreshRejectedBodyHang: status })
+    const auth = 'local-test-auth'
+    const { ctx, worker, address } = await startTokenWorker({
+      port: 0,
+      host: 'localhost',
+      internalSecret: auth,
+      idleEvictMs: 10_000,
+      persistenceBaseUrl: 'http://mock-cp.local/internal/v1/persistence',
+      fetchImpl: gateway.mockFetch,
+      tokenRefreshLeadMs: 0,
+      minRefreshDelayMs: 100,
+      tokenRefreshTimeoutMs: 1_000,
+    })
+    try {
+      const startedAt = Date.now()
+      const res = await postTurn(`http://localhost:${address.port}`, auth, turnBody(
+        `sess-rejected-body-${status}`,
+        '[delay:300] 慢速任务',
+        { tokenRefreshUrl: REFRESH_URL, tokenExpiresAt: new Date(Date.now() - 1_000).toISOString() },
+      ))
+      const frames = await readNdjson(res)
+
+      assert.ok(
+        frames.some((f) => f.type === 'turn_error' && f.code === 'AUTH_REJECTED'),
+        JSON.stringify(frames),
+      )
+      assert.deepEqual(gateway.tokenRefreshBodiesCancelled, [status])
+      assert.ok(Date.now() - startedAt < 800, 'a rejected response body must not wait for the timeout')
+    } finally {
+      await worker.drainAndClose()
+      await ctx.fiber.dispose()
+    }
   }
 })
