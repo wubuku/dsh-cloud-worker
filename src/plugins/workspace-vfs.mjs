@@ -23,6 +23,14 @@ export function isSafeVfsPath(path, operation = 'read') {
   return roots.some((root) => underRoot(path, root))
 }
 
+export function isSafeVfsGlobPattern(pattern) {
+  if (typeof pattern !== 'string' || pattern.length === 0 || pattern.length > 512) return false
+  if (!pattern.startsWith('/') || pattern.includes('\\') || pattern.includes('\0')) return false
+  if (pattern.split('/').some((segment) => segment === '..' || segment === '.')) return false
+  return pattern === '/**' || pattern.startsWith('/**/')
+    || READABLE_ROOTS.some((root) => underRoot(pattern, root))
+}
+
 export function readOnlyVfsOps(permissionMode) {
   const all = [...READ_ONLY_OPS]
   if (String(permissionMode).toLowerCase() === 'read_only') return all
@@ -89,9 +97,7 @@ export function registerWorkspaceVfsTools(agentCtx, options) {
         if (operation === 'grep' && args.path != null && !isSafeVfsPath(args.path, operation)) {
           throw new Error('Invalid VFS path for path (fail-closed)')
         }
-        if (operation === 'glob' && args.pattern != null
-            && args.pattern !== '/**' && !args.pattern.startsWith('/**/')
-            && !READABLE_ROOTS.some((root) => underRoot(args.pattern, root))) {
+        if (operation === 'glob' && !isSafeVfsGlobPattern(args.pattern)) {
           throw new Error('Invalid VFS glob pattern (fail-closed)')
         }
         const scope = turnScopeRef?.current

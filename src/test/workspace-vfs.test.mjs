@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   formatWorkspaceReminder,
+  isSafeVfsGlobPattern,
   isSafeVfsPath,
   readOnlyVfsOps,
   registerWorkspaceVfsTools,
@@ -127,6 +128,14 @@ test('workspace plugin sends structured VFS calls and hides write tools in read-
   await assert.rejects(
     () => agentCtx.registered.get('vfs_grep').execute({ query: 'x', path: '/workspace/../secret' }, {}),
     /Invalid VFS path/,
+  )
+  assert.equal(isSafeVfsGlobPattern('/session/**/*.md'), true)
+  assert.equal(isSafeVfsGlobPattern('/session/../workspace/**'), false)
+  assert.equal(isSafeVfsGlobPattern('../workspace/**'), false)
+  assert.equal(isSafeVfsGlobPattern('/session\\secret/**'), false)
+  await assert.rejects(
+    () => agentCtx.registered.get('vfs_glob').execute({ pattern: '/session/../workspace/**' }, {}),
+    /Invalid VFS glob pattern/,
   )
   dispose()
   assert.equal(agentCtx.registered.size, 0)
