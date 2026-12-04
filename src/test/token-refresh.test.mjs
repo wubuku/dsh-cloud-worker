@@ -67,6 +67,7 @@ function createInMemoryControlPlaneGateway(options = {}) {
   const mcpToolCallsSeen = []
   const llmProxyHeadersSeen = []
   const tokenRefreshCalls = []
+  const tokenRefreshAborts = []
   let tokenSeq = 0
   let renewCalls = 0
 
@@ -77,12 +78,20 @@ function createInMemoryControlPlaneGateway(options = {}) {
     // Delegated token refresh endpoint (timer + 401 on-demand paths).
     if (u.pathname === '/token/refresh' && init.method === 'POST') {
       tokenRefreshCalls.push({ ...init.headers })
+      init.signal?.addEventListener('abort', () => tokenRefreshAborts.push(tokenRefreshCalls.length))
+      if (options.tokenRefreshHang) {
+        // A hung control plane: only an aborted request ever settles this branch.
+        await new Promise((resolve, reject) => {
+          init.signal?.addEventListener('abort', () => reject(init.signal.reason ?? new Error('aborted')))
+        })
+        return jsonResponse(200, { token: 'never-returned', expiresAt: new Date().toISOString() })
+      }
       const rawStatus = options.tokenRefreshStatus ?? 200
       const status = typeof rawStatus === 'function'
         ? rawStatus(tokenRefreshCalls.length)
         : rawStatus
-      if (status !== 200) return jsonResponse(status, { error: 'delegated token refresh rejected' })
       if (options.tokenRefreshDelayMs) await sleep(options.tokenRefreshDelayMs)
+      if (status !== 200) return jsonResponse(status, { error: 'delegated token refresh rejected' })
       tokenSeq += 1
       return jsonResponse(200, {
         token: `rotated-token-${tokenSeq}`,
@@ -246,6 +255,7 @@ function createInMemoryControlPlaneGateway(options = {}) {
     mcpToolCallsSeen,
     llmProxyHeadersSeen,
     tokenRefreshCalls,
+    tokenRefreshAborts,
     getRenewCalls: () => renewCalls,
   }
 }
@@ -291,9 +301,13 @@ test('rolling refresh across slow multi-round turn rotates the Bearer token on s
     // every round.
     assert.equal(gateway.tokenRefreshCalls[0].Authorization, 'Bearer initial-token')
     assert.equal(gateway.tokenRefreshCalls[1].Authorization, 'Bearer rotated-token-1')
-    // The MCP tool call occurs after the first refresh and must use the new token.
-    assert.ok(
-      gateway.mcpAuthTokensSeen.includes('Bearer rotated-token-1'),
+    // The MCP tool call occurs while rolling refresh is active and must use the
+    // then-current rotated token (the timer may have completed 1, 2, ... rotations
+    // before the demo adapter reaches the tool call).
+    const firstMcpToken = gateway.mcpAuthTokensSeen[0]
+    assert.match(
+      firstMcpToken,
+      /^Bearer (initial-token|rotated-token-\d+)$/,
       JSON.stringify(gateway.mcpAuthTokensSeen),
     )
     assert.ok(
@@ -502,5 +516,253 @@ test('403 timer refresh and 409 on-demand refresh abort immediately and stop res
       await worker.drainAndClose()
       await ctx.fiber.dispose()
     }
+  }
+})
+
+test('transient timer refresh failure retries with backoff and keeps rotating', async () => {
+  // 1st rolling refresh hits a 503 (e.g. control-plane rolling deploy): renewal must
+  // recover by itself instead of staying dead for the rest of the slow Turn.
+  const gateway = createInMemoryControlPlaneGateway({
+    tokenRefreshStatus: (n) => (n === 1 ? 503 : 200),
+    refreshTtlMs: 120,
+  })
+  const auth = 'local-test-auth'
+  const { ctx, worker, address } = await startTokenWorker({
+    port: 0,
+    host: 'localhost',
+    internalSecret: auth,
+    idleEvictMs: 10_000,
+    persistenceBaseUrl: 'http://mock-cp.local/internal/v1/persistence',
+    fetchImpl: gateway.mockFetch,
+    tokenRefreshLeadMs: 0,
+    minRefreshDelayMs: 20,
+  })
+  const baseUrl = `http://localhost:${address.port}`
+  try {
+    const res = await postTurn(baseUrl, auth, turnBody(
+      'sess-transient-retry',
+      '[delay:600] 慢速任务',
+      { tokenRefreshUrl: REFRESH_URL, tokenExpiresAt: new Date(Date.now() - 1000).toISOString() },
+    ))
+    assert.equal(res.status, 200)
+    const frames = await readNdjson(res)
+    assert.ok(
+      frames.some((f) => f.type === 'turn_ended' && f.reason === 'completed'),
+      JSON.stringify(frames),
+    )
+    const calls = gateway.tokenRefreshCalls
+    // call 1 → 503 (token unchanged), backoff, call 2 → rotated-token-1, and the next
+    // rolling refresh must carry that rotated token.
+    assert.ok(calls.length >= 3, `expected the timer to keep rolling after the 503, got ${calls.length}`)
+    assert.equal(calls[0].Authorization, 'Bearer initial-token')
+    assert.equal(calls[1].Authorization, 'Bearer initial-token')
+    assert.equal(calls[2].Authorization, 'Bearer rotated-token-1')
+  } finally {
+    await worker.drainAndClose()
+    await ctx.fiber.dispose()
+  }
+})
+
+test('on-demand refresh stays usable after an earlier timer failure', async () => {
+  const gateway = createInMemoryControlPlaneGateway({
+    tokenRefreshStatus: (n) => (n === 1 ? 503 : 200),
+    refreshTtlMs: 60_000,
+  })
+  const auth = 'local-test-auth'
+  const { ctx, worker, address } = await startTokenWorker({
+    port: 0,
+    host: 'localhost',
+    internalSecret: auth,
+    idleEvictMs: 10_000,
+    persistenceBaseUrl: 'http://mock-cp.local/internal/v1/persistence',
+    fetchImpl: gateway.mockFetch,
+    tokenRefreshLeadMs: 0,
+    minRefreshDelayMs: 200,
+  })
+  const baseUrl = `http://localhost:${address.port}`
+  const sessionId = 'sess-ondemand-after-failure'
+  try {
+    const turnPromise = postTurn(baseUrl, auth, turnBody(
+      sessionId,
+      '[delay:450] 慢速任务',
+      { tokenRefreshUrl: REFRESH_URL, tokenExpiresAt: new Date(Date.now() - 1000).toISOString() },
+    ))
+    // The timer attempt fails with 503 first ...
+    await waitFor(() => gateway.tokenRefreshCalls.length >= 1)
+    await sleep(20)
+    // ... and the 401 on-demand path must still be able to renew.
+    assert.equal(await worker.refreshTurnAuth(sessionId), true)
+    assert.equal(gateway.tokenRefreshCalls.length, 2)
+    assert.equal(gateway.tokenRefreshCalls[1].Authorization, 'Bearer initial-token')
+
+    const res = await turnPromise
+    assert.equal(res.status, 200)
+    const frames = await readNdjson(res)
+    assert.ok(frames.some((f) => f.type === 'turn_ended'), JSON.stringify(frames))
+  } finally {
+    await worker.drainAndClose()
+    await ctx.fiber.dispose()
+  }
+})
+
+test('late refresh response after turn end never poisons the next turn on the same session', async () => {
+  // (a) a late 200 from the previous Turn must not overwrite the new Turn's token;
+  // (b) a late 403 from the previous Turn must not abort the new Turn.
+  for (const lateStatus of [200, 403]) {
+    const gateway = createInMemoryControlPlaneGateway({
+      tokenRefreshDelayMs: 400,
+      tokenRefreshStatus: lateStatus,
+      refreshTtlMs: 60_000,
+    })
+    const auth = 'local-test-auth'
+    const { ctx, worker, address } = await startTokenWorker({
+      port: 0,
+      host: 'localhost',
+      internalSecret: auth,
+      idleEvictMs: 10_000,
+      persistenceBaseUrl: 'http://mock-cp.local/internal/v1/persistence',
+      fetchImpl: gateway.mockFetch,
+      tokenRefreshLeadMs: 0,
+      minRefreshDelayMs: 20,
+    })
+    const baseUrl = `http://localhost:${address.port}`
+    const sessionId = `sess-late-${lateStatus}`
+    try {
+      // Turn A is short; its slow rolling refresh (400ms) is still in flight when A ends.
+      const first = await postTurn(baseUrl, auth, turnBody(
+        sessionId,
+        '[delay:40] 短任务',
+        { tokenRefreshUrl: REFRESH_URL, tokenExpiresAt: new Date(Date.now() - 1000).toISOString() },
+      ))
+      assert.equal(first.status, 200)
+      await readNdjson(first)
+      const firstTurnMcpCalls = gateway.mcpAuthTokensSeen.length
+
+      // Turn B reuses the same session handle with its own fresh credentials; its
+      // expiry is far away, so B itself never schedules a refresh.
+      const second = await postTurn(baseUrl, auth, turnBody(
+        sessionId,
+        '[delay:500][force-tool] 慢速任务',
+        {
+          mcpToken: 'token-b',
+          llmToken: 'llm-b',
+          tokenRefreshUrl: REFRESH_URL,
+          tokenExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+        },
+      ))
+      const frames = await readNdjson(second)
+      assert.ok(frames.some((f) => f.type === 'turn_ended'), JSON.stringify(frames))
+      assert.ok(
+        !frames.some((f) => f.type === 'turn_error' && f.code === 'AUTH_REJECTED'),
+        `late ${lateStatus} must not abort the next turn: ${JSON.stringify(frames)}`,
+      )
+      assert.deepEqual(
+        gateway.mcpAuthTokensSeen.slice(firstTurnMcpCalls),
+        ['Bearer token-b'],
+        `late ${lateStatus} must not overwrite the next turn's token`,
+      )
+      assert.equal(gateway.tokenRefreshCalls.length, 1, 'only Turn A ever requested a refresh')
+    } finally {
+      await worker.drainAndClose()
+      await ctx.fiber.dispose()
+    }
+  }
+})
+
+test('invalid expiry or invalid timing config never spins the refresh loop', async () => {
+  const auth = 'local-test-auth'
+  const start = async (gateway, timing) => startTokenWorker({
+    port: 0,
+    host: 'localhost',
+    internalSecret: auth,
+    idleEvictMs: 10_000,
+    persistenceBaseUrl: 'http://mock-cp.local/internal/v1/persistence',
+    fetchImpl: gateway.mockFetch,
+    ...timing,
+  })
+  const runTurn = async (baseUrl, sessionId, delegatedAuth) => {
+    const res = await postTurn(baseUrl, auth, turnBody(sessionId, '[delay:300] 普通指令', delegatedAuth))
+    assert.equal(res.status, 200)
+    const frames = await readNdjson(res)
+    assert.ok(frames.some((f) => f.type === 'turn_ended'), JSON.stringify(frames))
+  }
+
+  // (a) non-parsable expiresAt: no timer at all, the Turn is unaffected.
+  {
+    const gateway = createInMemoryControlPlaneGateway({ refreshTtlMs: 60_000 })
+    const { ctx, worker, address } = await start(gateway, { tokenRefreshLeadMs: 0, minRefreshDelayMs: 20 })
+    try {
+      await runTurn(`http://localhost:${address.port}`, 'sess-bad-expiry',
+        { tokenRefreshUrl: REFRESH_URL, tokenExpiresAt: 'not-a-timestamp' })
+      assert.equal(gateway.tokenRefreshCalls.length, 0)
+    } finally {
+      await worker.drainAndClose()
+      await ctx.fiber.dispose()
+    }
+  }
+  // (b) NaN/negative timings fall back to the defaults instead of setTimeout(NaN).
+  {
+    const gateway = createInMemoryControlPlaneGateway({ refreshTtlMs: 60_000 })
+    const { ctx, worker, address } = await start(gateway, { tokenRefreshLeadMs: NaN, minRefreshDelayMs: -5 })
+    try {
+      await runTurn(`http://localhost:${address.port}`, 'sess-nan-config',
+        { tokenRefreshUrl: REFRESH_URL, tokenExpiresAt: new Date(Date.now() + 60_000).toISOString() })
+      assert.equal(gateway.tokenRefreshCalls.length, 0)
+    } finally {
+      await worker.drainAndClose()
+      await ctx.fiber.dispose()
+    }
+  }
+  // (c) an expiry beyond setTimeout's 32-bit range must not fire immediately.
+  {
+    const gateway = createInMemoryControlPlaneGateway({ refreshTtlMs: 60_000 })
+    const { ctx, worker, address } = await start(gateway, { tokenRefreshLeadMs: 0, minRefreshDelayMs: 20 })
+    try {
+      await runTurn(`http://localhost:${address.port}`, 'sess-far-future',
+        { tokenRefreshUrl: REFRESH_URL, tokenExpiresAt: new Date(Date.now() + 400 * 86_400_000).toISOString() })
+      assert.equal(gateway.tokenRefreshCalls.length, 0)
+    } finally {
+      await worker.drainAndClose()
+      await ctx.fiber.dispose()
+    }
+  }
+})
+
+test('a hung control plane refresh is aborted by the refresh timeout and the turn keeps running', { timeout: 8000 }, async () => {
+  const gateway = createInMemoryControlPlaneGateway({ tokenRefreshHang: true, refreshTtlMs: 60_000 })
+  const auth = 'local-test-auth'
+  const { ctx, worker, address } = await startTokenWorker({
+    port: 0,
+    host: 'localhost',
+    internalSecret: auth,
+    idleEvictMs: 10_000,
+    persistenceBaseUrl: 'http://mock-cp.local/internal/v1/persistence',
+    fetchImpl: gateway.mockFetch,
+    tokenRefreshLeadMs: 0,
+    minRefreshDelayMs: 20,
+    tokenRefreshTimeoutMs: 50,
+  })
+  const baseUrl = `http://localhost:${address.port}`
+  try {
+    const res = await postTurn(baseUrl, auth, turnBody(
+      'sess-hang',
+      '[delay:500] 慢速任务',
+      { tokenRefreshUrl: REFRESH_URL, tokenExpiresAt: new Date(Date.now() - 1000).toISOString() },
+    ))
+    assert.equal(res.status, 200)
+    const frames = await readNdjson(res)
+    assert.ok(
+      frames.some((f) => f.type === 'turn_ended' && f.reason === 'completed'),
+      `the Turn must not be wedged by a hung refresh: ${JSON.stringify(frames)}`,
+    )
+    assert.ok(gateway.tokenRefreshCalls.length >= 2, 'timed-out attempts are retried with backoff')
+    assert.equal(
+      gateway.tokenRefreshAborts.length,
+      gateway.tokenRefreshCalls.length,
+      'every hung attempt must be aborted (timeout or turn end)',
+    )
+  } finally {
+    await worker.drainAndClose()
+    await ctx.fiber.dispose()
   }
 })

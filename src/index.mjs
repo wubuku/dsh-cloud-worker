@@ -101,6 +101,7 @@ export async function startCloudWorker(options = {}) {
     mcpToolPrefix: options.mcpToolPrefix ?? process.env.MCP_TOOL_PREFIX ?? 'scenemill',
     tokenRefreshLeadMs: options.tokenRefreshLeadMs,
     minRefreshDelayMs: options.minRefreshDelayMs,
+    tokenRefreshTimeoutMs: options.tokenRefreshTimeoutMs,
     persistence,
     turnCredentials: llmState?.turnCredentials,
     fetchImpl: options.fetchImpl,

@@ -28,15 +28,41 @@ function resolveDshRoot(explicitRoot) {
 function link(name, target) {
   const linkPath = path.join(modulesDir, name)
   fs.mkdirSync(path.dirname(linkPath), { recursive: true })
-  for (let attempt = 0; attempt < 10; attempt += 1) {
+  const lockPath = `${linkPath}.link-lock`
+  let lockAcquired = false
+  for (let attempt = 0; attempt < 100; attempt += 1) {
     try {
-      fs.rmSync(linkPath, { force: true, recursive: true })
-      fs.symlinkSync(target, linkPath, 'dir')
-      return
+      fs.mkdirSync(lockPath)
+      lockAcquired = true
+      break
     } catch (error) {
-      if (error?.code !== 'EEXIST' || attempt === 9) throw error
+      if (error?.code !== 'EEXIST' || attempt === 99) throw error
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2)
     }
+  }
+  // Each test file calls ensureRuntimeLinks(), and `node --test` loads test files
+  // concurrently. Replacing this symlink in place races with ESM resolution and
+  // can leave a momentary ENOENT; atomically replace through a private temp name.
+  // The lock is cross-process because npm may run several test workers together.
+  const tempPath = path.join(
+    path.dirname(linkPath),
+    `.${path.basename(linkPath)}.link-${process.pid}-${Math.random().toString(36).slice(2)}`,
+  )
+  try {
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      try {
+        fs.rmSync(tempPath, { force: true, recursive: true })
+        fs.symlinkSync(target, tempPath, 'dir')
+        fs.renameSync(tempPath, linkPath)
+        return
+      } catch (error) {
+        fs.rmSync(tempPath, { force: true, recursive: true })
+        if ((error?.code !== 'EEXIST' && error?.code !== 'ENOTEMPTY') || attempt === 9) throw error
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2)
+      }
+    }
+  } finally {
+    if (lockAcquired) fs.rmSync(lockPath, { force: true, recursive: true })
   }
 }
 

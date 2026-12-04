@@ -30,6 +30,11 @@ export const name = 'dsh-cloud-http-worker'
 
 const DEFAULT_MAX_BODY_BYTES = 1_048_576 // 1 MiB
 const DEFAULT_GRACEFUL_SHUTDOWN_MS = 25_000
+const DEFAULT_TOKEN_REFRESH_TIMEOUT_MS = 15_000
+/** setTimeout delays beyond 2^31-1 ms fire immediately in Node; clamp so a bogus expiry can never spin. */
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1
+/** Upper bound of the exponential backoff between rolling-refresh retries. */
+const MAX_REFRESH_RETRY_DELAY_MS = 30_000
 
 function describeErrorChain(error) {
   const parts = []
@@ -65,6 +70,17 @@ function secretsMatch(expected, actual) {
   return timingSafeEqual(a, b)
 }
 
+/**
+ * Rolling-refresh timings must never be NaN/negative/non-numeric: `setTimeout(fn, NaN)`
+ * fires ~immediately, which would turn the refresh timer into a tight loop against the
+ * control plane. Anything invalid falls back to the documented default.
+ */
+function safeTimingMs(value, fallbackMs) {
+  const parsed = Number(value)
+  if (value == null || value === '' || !Number.isFinite(parsed) || parsed < 0) return fallbackMs
+  return parsed
+}
+
 export class CloudHttpWorker {
   #handles = new Map()
   #inFlightTurns = new Set()
@@ -91,8 +107,9 @@ export class CloudHttpWorker {
     this.persistence = config.persistence
     this.turnCredentials = config.turnCredentials
     this.fetchImpl = config.fetchImpl ?? globalThis.fetch
-    this.tokenRefreshLeadMs = config.tokenRefreshLeadMs ?? 60_000
-    this.minRefreshDelayMs = config.minRefreshDelayMs ?? 1_000
+    this.tokenRefreshLeadMs = safeTimingMs(config.tokenRefreshLeadMs, 60_000)
+    this.minRefreshDelayMs = Math.max(1, safeTimingMs(config.minRefreshDelayMs, 1_000))
+    this.tokenRefreshTimeoutMs = Math.max(1, safeTimingMs(config.tokenRefreshTimeoutMs, DEFAULT_TOKEN_REFRESH_TIMEOUT_MS))
 
     this.persistence?.setOwnershipAbortHandler?.((sessionId, reason) => {
       this.#handleOwnershipAbort(sessionId, reason)
@@ -366,7 +383,7 @@ export class CloudHttpWorker {
           proposals.push(proposal)
           writeFrame({ type: 'approval_required', proposal })
         }
-        tokenRefreshCtl = this.#startTokenRefresh(entry, payload)
+        tokenRefreshCtl = this.#startTokenRefresh(entry, payload, sessionId)
 
         clearTimeout(entry.evictTimer)
         entry.turnActive = true
@@ -516,28 +533,62 @@ export class CloudHttpWorker {
     return false
   }
 
-  #startTokenRefresh(entry, payload) {
+  /**
+   * Rolling delegated-token refresh for slow turns.
+   *
+   * Failure semantics (Wave 6.5):
+   * - 403/409 from the control plane is terminal: stop the timer, mark the Turn
+   *   `auth_rejected` and cancel it (both the timer path and the 401 on-demand path).
+   * - Any other failure (network error, 5xx, timeout, malformed payload) is transient:
+   *   the timer backs off and retries, and the on-demand 401 path stays usable. A single
+   *   transient blip must never disable renewal for the rest of a slow Turn.
+   * - `stop()` is terminal for the Turn: late responses are discarded and never touch the
+   *   shared `entry` again (the next Turn on the same session may already be running).
+   * - The timer path and the 401 path share one in-flight promise per session entry.
+   */
+  #startTokenRefresh(entry, payload, sessionId) {
     const auth = payload.delegatedAuth || {}
     if (!auth.tokenRefreshUrl || !auth.tokenExpiresAt || !payload.turnId) return null
-    const state = { timer: undefined, stopped: false }
+    const state = { timer: undefined, stopped: false, controller: undefined, failures: 0 }
 
     const refresh = async () => {
       if (state.stopped) return false
       if (entry.refreshPromise) return entry.refreshPromise
-      entry.refreshPromise = (async () => {
+      const attempt = (async () => {
         const current = entry.turnAuth.current
         if (!current?.mcpToken) return false
-        const res = await this.fetchImpl(auth.tokenRefreshUrl, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(this.internalSecret ? { 'X-Internal-Worker-Secret': this.internalSecret } : {}),
-            'X-Tenant-Id': payload.tenantId,
-            'X-Agent-Session-Id': entry.handle.id ?? payload.sessionId,
-            'X-Agent-Turn-Id': payload.turnId,
-            Authorization: `Bearer ${current.mcpToken}`,
-          },
-        })
+        const controller = new AbortController()
+        state.controller = controller
+        const timeoutTimer = setTimeout(
+          () => controller.abort(new Error(`delegated token refresh timed out after ${this.tokenRefreshTimeoutMs}ms`)),
+          this.tokenRefreshTimeoutMs,
+        )
+        timeoutTimer.unref?.()
+        let res
+        try {
+          res = await this.fetchImpl(auth.tokenRefreshUrl, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(this.internalSecret ? { 'X-Internal-Worker-Secret': this.internalSecret } : {}),
+              'X-Tenant-Id': payload.tenantId,
+              'X-Agent-Session-Id': sessionId,
+              'X-Agent-Turn-Id': payload.turnId,
+              Authorization: `Bearer ${current.mcpToken}`,
+            },
+            signal: controller.signal,
+          })
+        } catch (error) {
+          // Aborted by stop() after the Turn ended: nothing left to renew for this Turn.
+          if (state.stopped) return false
+          throw error
+        } finally {
+          clearTimeout(timeoutTimer)
+          if (state.controller === controller) state.controller = undefined
+        }
+        // A response that lands after this Turn ended (or after a newer Turn started on the
+        // same session) must never overwrite credentials or abort that newer Turn.
+        if (state.stopped) return false
         if (res.status === 403 || res.status === 409) {
           // Abort immediately for BOTH the timer path and the 401 on-demand
           // refreshTurnAuth path before the rejection propagates.
@@ -554,6 +605,7 @@ export class CloudHttpWorker {
           throw new Error(`delegated token refresh failed (${res.status}): ${await res.text().catch(() => '')}`)
         }
         const data = await res.json()
+        if (state.stopped) return false
         if (!data?.token) throw new Error('delegated token refresh returned no token')
         entry.turnAuth.current = {
           ...entry.turnAuth.current,
@@ -561,28 +613,48 @@ export class CloudHttpWorker {
           llmToken: data.token,
           tokenExpiresAt: data.expiresAt,
         }
-        const creds = this.turnCredentials?.get(payload.sessionId)
+        const creds = this.turnCredentials?.get(sessionId)
         if (creds) {
-          this.turnCredentials.set(payload.sessionId, { ...creds, llmToken: data.token })
+          this.turnCredentials.set(sessionId, { ...creds, llmToken: data.token })
         }
+        state.failures = 0
         return true
-      })().finally(() => { entry.refreshPromise = undefined })
-      return entry.refreshPromise
+      })()
+      // Only the owner of the slot may clear it: a late attempt from a previous Turn must
+      // not drop the single-flight marker of the Turn that is running now.
+      const tracked = attempt.finally(() => {
+        if (entry.refreshPromise === tracked) entry.refreshPromise = undefined
+      })
+      entry.refreshPromise = tracked
+      return tracked
     }
     entry.turnAuth.refresh = refresh
 
     const schedule = () => {
       if (state.stopped) return
-      const expiresAt = Date.parse(entry.turnAuth.current?.tokenExpiresAt || auth.tokenExpiresAt)
+      const expiresAt = Date.parse(entry.turnAuth.current?.tokenExpiresAt || '')
+      // Invalid/absent expiry: never spin; the on-demand 401 path still renews.
       if (!Number.isFinite(expiresAt)) return
-      const delay = Math.max(this.minRefreshDelayMs, expiresAt - Date.now() - this.tokenRefreshLeadMs)
+      const delay = Math.min(
+        MAX_TIMER_DELAY_MS,
+        Math.max(this.minRefreshDelayMs, expiresAt - Date.now() - this.tokenRefreshLeadMs),
+      )
       state.timer = setTimeout(async () => {
+        if (state.stopped) return
         try {
           if (await refresh()) schedule()
         } catch {
-          // refresh() already aborted the turn on 403/409; just stop rescheduling.
-          state.stopped = true
-          clearTimeout(state.timer)
+          // 403/409 already aborted this Turn (terminal); a Turn that ended meanwhile is
+          // handled by stop(). Everything else is transient: back off, retry later and keep
+          // the on-demand path alive.
+          if (state.stopped) return
+          state.failures += 1
+          const retryDelay = Math.min(
+            MAX_REFRESH_RETRY_DELAY_MS,
+            this.minRefreshDelayMs * 2 ** state.failures,
+          )
+          state.timer = setTimeout(schedule, retryDelay)
+          state.timer.unref?.()
         }
       }, delay)
       state.timer.unref?.()
@@ -592,6 +664,7 @@ export class CloudHttpWorker {
       stop() {
         state.stopped = true
         clearTimeout(state.timer)
+        state.controller?.abort()
       },
     }
   }
