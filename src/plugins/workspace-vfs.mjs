@@ -42,6 +42,8 @@ export function formatWorkspaceReminder(vfsEnabled, guidance = null) {
     `Session-private state lives under \`/session\` (read-only in READ_ONLY sessions). Keep the durable task checklist in ${planPaths.join(' and ')} and put oversized tool output under \`${offloadRoot}\`.`,
     'After a long pause, eviction, or context compaction, read `/session/plan.md` before continuing and resume from its checklist.',
     'When a long draft has been written to `/workspace`, retain its path and a short summary in conversation instead of repeating the full body.',
+    'Search with `vfs_grep(query, contextLines=2)` (like grep -C) to get surrounding lines in one call instead of a follow-up `vfs_read`; omit `contextLines` for single-line matches.',
+    'Before reading a large file, call `vfs_stat` for `totalLines`, then `vfs_read(startLine, endLine)` a narrow slice; a script table of contents, when present, is at `/session/script-toc.md`.',
     '</virtual_workspace>',
   ].join('\n')
 }
@@ -170,6 +172,12 @@ export function registerWorkspaceVfsTools(agentCtx, options) {
       type: 'object', required: ['query'], properties: {
         query: { type: 'string' }, path: { type: 'string' },
         regex: { type: 'boolean' }, ignoreCase: { type: 'boolean' }, limit: { type: 'integer' },
+        contextLines: {
+          type: 'integer', minimum: 0, maximum: 5,
+          // 不声明 default：旧调用不传该键时控制面必须保持原 VfsGrepResult wire（向后兼容红线）。
+          // 模型想省一轮 vfs_read 就显式传 2。
+          description: 'Number of surrounding lines before and after each match (like grep -C). Max 5; pass 2 to get context, omit for single-line matches.',
+        },
       },
     }, 'grep', []),
     register('vfs_savepoint', 'Create a named savepoint in the project workspace.', {
