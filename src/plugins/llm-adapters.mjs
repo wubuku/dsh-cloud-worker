@@ -430,9 +430,11 @@ export class OpenAiCompatibleProxyLlmAdapter extends LlmAdapter {
 
     let res = await send()
     if (res.status === 401 && typeof this.onUnauthorized === 'function') {
-      await this.onUnauthorized(options.sessionId)
-      creds = this.turnCredentials.get(options.sessionId)
-      res = await send()
+      const refreshed = await this.onUnauthorized(options.sessionId)
+      if (refreshed === true) {
+        creds = this.turnCredentials.get(options.sessionId)
+        res = await send()
+      }
     }
 
     if (!res.ok) {

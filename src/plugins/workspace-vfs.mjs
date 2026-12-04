@@ -109,8 +109,9 @@ export function registerWorkspaceVfsTools(agentCtx, options) {
         )
         let res = await send()
         if (res.status === 401 && typeof turnAuthRef?.refresh === 'function') {
-          await turnAuthRef.refresh()
-          res = await send()
+          if (await turnAuthRef.refresh() === true) {
+            res = await send()
+          }
         }
         if (!res.ok) {
           throw new Error(`vfs_${operation} failed (${res.status}): ${await res.text()}`)

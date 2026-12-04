@@ -55,10 +55,10 @@ export async function registerScopedMcpTools(agentCtx, options) {
           return await callMcpTool(auth.mcpEndpoint, auth.mcpToken, rawTool.name, args, exec.signal, fetchImpl)
         } catch (err) {
           if (err?.status === 401 && typeof turnAuthRef?.refresh === 'function') {
-            await turnAuthRef.refresh()
-            const refreshed = turnAuthRef.current
-            if (refreshed?.mcpEndpoint && refreshed?.mcpToken) {
-              return await callMcpTool(refreshed.mcpEndpoint, refreshed.mcpToken, rawTool.name, args, exec.signal, fetchImpl)
+            const refreshed = await turnAuthRef.refresh()
+            const latest = turnAuthRef.current
+            if (refreshed === true && latest?.mcpEndpoint && latest?.mcpToken) {
+              return await callMcpTool(latest.mcpEndpoint, latest.mcpToken, rawTool.name, args, exec.signal, fetchImpl)
             }
           }
           throw err

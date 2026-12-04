@@ -86,6 +86,16 @@ function createInMemoryControlPlaneGateway(options = {}) {
         })
         return jsonResponse(200, { token: 'never-returned', expiresAt: new Date().toISOString() })
       }
+      if (options.tokenRefreshBodyHang) {
+        const body = new ReadableStream({
+          start(controller) {
+            init.signal?.addEventListener('abort', () => {
+              controller.error(init.signal.reason ?? new Error('aborted'))
+            })
+          },
+        })
+        return new Response(body, { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
       const rawStatus = options.tokenRefreshStatus ?? 200
       const status = typeof rawStatus === 'function'
         ? rawStatus(tokenRefreshCalls.length)
@@ -93,9 +103,15 @@ function createInMemoryControlPlaneGateway(options = {}) {
       if (options.tokenRefreshDelayMs) await sleep(options.tokenRefreshDelayMs)
       if (status !== 200) return jsonResponse(status, { error: 'delegated token refresh rejected' })
       tokenSeq += 1
+      const configuredExpiry = options.tokenRefreshExpiresAt
+      const expiresAt = typeof configuredExpiry === 'function'
+        ? configuredExpiry(tokenSeq)
+        : configuredExpiry === 'past'
+          ? new Date(Date.now() - 1_000).toISOString()
+          : configuredExpiry ?? new Date(Date.now() + (options.refreshTtlMs ?? 250)).toISOString()
       return jsonResponse(200, {
         token: `rotated-token-${tokenSeq}`,
-        expiresAt: new Date(Date.now() + (options.refreshTtlMs ?? 250)).toISOString(),
+        expiresAt,
       })
     }
 
@@ -761,6 +777,72 @@ test('a hung control plane refresh is aborted by the refresh timeout and the tur
       gateway.tokenRefreshCalls.length,
       'every hung attempt must be aborted (timeout or turn end)',
     )
+  } finally {
+    await worker.drainAndClose()
+    await ctx.fiber.dispose()
+  }
+})
+
+test('stalled refresh response body is covered by the same timeout', { timeout: 8000 }, async () => {
+  const gateway = createInMemoryControlPlaneGateway({ tokenRefreshBodyHang: true })
+  const auth = 'local-test-auth'
+  const { ctx, worker, address } = await startTokenWorker({
+    port: 0,
+    host: 'localhost',
+    internalSecret: auth,
+    idleEvictMs: 10_000,
+    persistenceBaseUrl: 'http://mock-cp.local/internal/v1/persistence',
+    fetchImpl: gateway.mockFetch,
+    tokenRefreshLeadMs: 0,
+    minRefreshDelayMs: 20,
+    tokenRefreshTimeoutMs: 50,
+  })
+  try {
+    const res = await postTurn(`http://localhost:${address.port}`, auth, turnBody(
+      'sess-body-hang',
+      '[delay:450] 慢速任务',
+      { tokenRefreshUrl: REFRESH_URL, tokenExpiresAt: new Date(Date.now() - 1000).toISOString() },
+    ))
+    const frames = await readNdjson(res)
+    assert.ok(
+      frames.some((f) => f.type === 'turn_ended' && f.reason === 'completed'),
+      `a stalled response body must not wedge refresh: ${JSON.stringify(frames)}`,
+    )
+    assert.ok(gateway.tokenRefreshCalls.length >= 2)
+    assert.equal(gateway.tokenRefreshAborts.length, gateway.tokenRefreshCalls.length)
+  } finally {
+    await worker.drainAndClose()
+    await ctx.fiber.dispose()
+  }
+})
+
+test('refresh responses with a past expiry are rejected and backed off instead of spinning', async () => {
+  const gateway = createInMemoryControlPlaneGateway({
+    tokenRefreshExpiresAt: 'past',
+    refreshTtlMs: 60_000,
+  })
+  const auth = 'local-test-auth'
+  const { ctx, worker, address } = await startTokenWorker({
+    port: 0,
+    host: 'localhost',
+    internalSecret: auth,
+    idleEvictMs: 10_000,
+    persistenceBaseUrl: 'http://mock-cp.local/internal/v1/persistence',
+    fetchImpl: gateway.mockFetch,
+    tokenRefreshLeadMs: 0,
+    minRefreshDelayMs: 20,
+  })
+  try {
+    const res = await postTurn(`http://localhost:${address.port}`, auth, turnBody(
+      'sess-past-refresh',
+      '[delay:450] 慢速任务',
+      { tokenRefreshUrl: REFRESH_URL, tokenExpiresAt: new Date(Date.now() - 1000).toISOString() },
+    ))
+    const frames = await readNdjson(res)
+    assert.ok(frames.some((f) => f.type === 'turn_ended'), JSON.stringify(frames))
+    // Exponential backoff: 20,40,80,160,320ms ... must stay far below a 1-second spin.
+    assert.ok(gateway.tokenRefreshCalls.length <= 6, JSON.stringify(gateway.tokenRefreshCalls))
+    assert.ok(gateway.tokenRefreshCalls.length >= 2)
   } finally {
     await worker.drainAndClose()
     await ctx.fiber.dispose()

@@ -564,9 +564,8 @@ export class CloudHttpWorker {
           this.tokenRefreshTimeoutMs,
         )
         timeoutTimer.unref?.()
-        let res
         try {
-          res = await this.fetchImpl(auth.tokenRefreshUrl, {
+          const res = await this.fetchImpl(auth.tokenRefreshUrl, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -578,6 +577,9 @@ export class CloudHttpWorker {
             },
             signal: controller.signal,
           })
+          // The abort deadline covers headers AND body: a control plane that returns the
+          // status line and then stalls the body must not wedge renewal for a slow Turn.
+          return await readRefreshResponse(res)
         } catch (error) {
           // Aborted by stop() after the Turn ended: nothing left to renew for this Turn.
           if (state.stopped) return false
@@ -586,45 +588,59 @@ export class CloudHttpWorker {
           clearTimeout(timeoutTimer)
           if (state.controller === controller) state.controller = undefined
         }
-        // A response that lands after this Turn ended (or after a newer Turn started on the
-        // same session) must never overwrite credentials or abort that newer Turn.
-        if (state.stopped) return false
-        if (res.status === 403 || res.status === 409) {
-          // Abort immediately for BOTH the timer path and the 401 on-demand
-          // refreshTurnAuth path before the rejection propagates.
-          state.stopped = true
-          clearTimeout(state.timer)
-          entry.abortReason = 'auth_rejected'
-          entry.handle?.agent?.cancel?.({ kind: 'user', reason: 'Delegated token refresh was rejected' })
-          const error = new Error(`delegated token refresh rejected (${res.status})`)
-          error.code = 'AUTH_REJECTED'
-          error.status = res.status
-          throw error
-        }
-        if (!res.ok) {
-          throw new Error(`delegated token refresh failed (${res.status}): ${await res.text().catch(() => '')}`)
-        }
-        const data = await res.json()
-        if (state.stopped) return false
-        if (!data?.token) throw new Error('delegated token refresh returned no token')
-        entry.turnAuth.current = {
-          ...entry.turnAuth.current,
-          mcpToken: data.token,
-          llmToken: data.token,
-          tokenExpiresAt: data.expiresAt,
-        }
-        const creds = this.turnCredentials?.get(sessionId)
-        if (creds) {
-          this.turnCredentials.set(sessionId, { ...creds, llmToken: data.token })
-        }
-        state.failures = 0
-        return true
       })()
       // Only the owner of the slot may clear it: a late attempt from a previous Turn must
       // not drop the single-flight marker of the Turn that is running now.
-      const tracked = attempt.finally(() => {
-        if (entry.refreshPromise === tracked) entry.refreshPromise = undefined
-      })
+      const tracked = attempt
+        .then((response) => {
+          // A response that lands after this Turn ended (or after a newer Turn started on the
+          // same session) must never overwrite credentials or abort that newer Turn.
+          if (state.stopped) return false
+          if (response.status === 403 || response.status === 409) {
+            // Abort immediately for BOTH the timer path and the 401 on-demand
+            // refreshTurnAuth path before the rejection propagates.
+            state.stopped = true
+            clearTimeout(state.timer)
+            entry.abortReason = 'auth_rejected'
+            entry.handle?.agent?.cancel?.({ kind: 'user', reason: 'Delegated token refresh was rejected' })
+            const error = new Error(`delegated token refresh rejected (${response.status})`)
+            error.code = 'AUTH_REJECTED'
+            error.status = response.status
+            throw error
+          }
+          if (response.status !== 200) {
+            throw new Error(`delegated token refresh failed (${response.status}): ${response.body}`)
+          }
+          let data
+          try {
+            data = JSON.parse(response.body)
+          } catch {
+            throw new Error('delegated token refresh returned a non-JSON body')
+          }
+          if (!data?.token) throw new Error('delegated token refresh returned no token')
+          const expiresAt = Date.parse(data.expiresAt ?? '')
+          // A renewed token must actually extend the validity window. Accepting an already
+          // expired/invalid expiry would make schedule() clamp to minRefreshDelayMs and hammer
+          // the control plane once per second for the rest of the Turn.
+          if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+            throw new Error('delegated token refresh returned an invalid or already expired expiresAt')
+          }
+          entry.turnAuth.current = {
+            ...entry.turnAuth.current,
+            mcpToken: data.token,
+            llmToken: data.token,
+            tokenExpiresAt: data.expiresAt,
+          }
+          const creds = this.turnCredentials?.get(sessionId)
+          if (creds) {
+            this.turnCredentials.set(sessionId, { ...creds, llmToken: data.token })
+          }
+          state.failures = 0
+          return true
+        })
+        .finally(() => {
+          if (entry.refreshPromise === tracked) entry.refreshPromise = undefined
+        })
       entry.refreshPromise = tracked
       return tracked
     }
@@ -818,4 +834,21 @@ function readJsonBody(req, maxBytes = DEFAULT_MAX_BODY_BYTES) {
       if (!aborted) reject(err)
     })
   })
+}
+
+/**
+ * Consume a refresh response while the caller's AbortController deadline is still armed.
+ * Bounding only `fetch()` would leave a stalled response body able to wedge the
+ * single-flight refresh promise indefinitely.
+ */
+async function readRefreshResponse(res) {
+  if (res.status === 403 || res.status === 409) {
+    await res.body?.cancel?.().catch?.(() => {})
+    return { status: res.status, body: '' }
+  }
+  if (!res.ok) {
+    const text = await res.text().catch(() => '')
+    return { status: res.status, body: text.slice(0, 500) }
+  }
+  return { status: res.status, body: await res.text() }
 }
