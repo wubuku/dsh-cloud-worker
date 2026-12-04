@@ -758,6 +758,40 @@ test('invalid expiry or invalid timing config never spins the refresh loop', asy
   }
 })
 
+test('missing current MCP token is a quiet no-op and does not allocate refresh timers', async () => {
+  const auth = 'local-test-auth'
+  const gateway = createInMemoryControlPlaneGateway({ refreshTtlMs: 60_000 })
+  const { ctx, worker, address } = await startTokenWorker({
+    port: 0,
+    host: 'localhost',
+    internalSecret: auth,
+    idleEvictMs: 10_000,
+    persistenceBaseUrl: 'http://mock-cp.local/internal/v1/persistence',
+    fetchImpl: gateway.mockFetch,
+    tokenRefreshLeadMs: 0,
+    minRefreshDelayMs: 20,
+    tokenRefreshTimeoutMs: 50,
+  })
+  try {
+    const res = await postTurn(`http://localhost:${address.port}`, auth, turnBody(
+      'sess-missing-current-token',
+      '[delay:100] 普通任务',
+      {
+        tokenRefreshUrl: REFRESH_URL,
+        tokenExpiresAt: new Date(Date.now() - 1_000).toISOString(),
+        mcpToken: null,
+      },
+    ))
+    const frames = await readNdjson(res)
+    assert.ok(frames.some((frame) => frame.type === 'turn_ended' && frame.reason === 'completed'))
+    assert.equal(gateway.tokenRefreshCalls.length, 0)
+    assert.equal(gateway.tokenRefreshAborts.length, 0)
+  } finally {
+    await worker.drainAndClose()
+    await ctx.fiber.dispose()
+  }
+})
+
 test('a hung control plane refresh is aborted by the refresh timeout and the turn keeps running', { timeout: 8000 }, async () => {
   const gateway = createInMemoryControlPlaneGateway({ tokenRefreshHang: true, refreshTtlMs: 60_000 })
   const auth = 'local-test-auth'

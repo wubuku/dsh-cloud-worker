@@ -555,6 +555,8 @@ export class CloudHttpWorker {
     const refresh = async () => {
       if (state.stopped) return false
       if (entry.refreshPromise) return entry.refreshPromise
+      const current = entry.turnAuth.current
+      if (!current?.mcpToken) return false
       const controller = new AbortController()
       state.controller = controller
       if (state.stopped) {
@@ -567,8 +569,6 @@ export class CloudHttpWorker {
       )
       timeoutTimer.unref?.()
       const attempt = (async () => {
-        const current = entry.turnAuth.current
-        if (!current?.mcpToken) return false
         try {
           controller.signal.throwIfAborted()
           const res = await this.fetchImpl(auth.tokenRefreshUrl, {
@@ -621,6 +621,7 @@ export class CloudHttpWorker {
           // A response that lands after this Turn ended (or after a newer Turn started on the
           // same session) must never overwrite credentials or abort that newer Turn.
           if (state.stopped) return false
+          if (!response) return false
           if (response.status === 403 || response.status === 409) {
             // Abort immediately for BOTH the timer path and the 401 on-demand
             // refreshTurnAuth path before the rejection propagates.
@@ -893,6 +894,7 @@ async function readResponseText(res, signal) {
       chunks.push(value)
       totalBytes += value.byteLength
       if (totalBytes > MAX_TOKEN_REFRESH_BODY_BYTES) {
+        await reader.cancel().catch(() => {})
         throw new Error('delegated token refresh response body exceeds 1 MiB')
       }
     }
