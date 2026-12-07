@@ -35,9 +35,9 @@ async function sleepAbortable(ms, signal) {
 export class ScriptedDemoLlmAdapter extends LlmAdapter {
   constructor(options = {}) {
     super()
-    this.mcpToolPrefix = options.mcpToolPrefix
-      ?? process.env.MCP_TOOL_PREFIX
-      ?? 'scenemill'
+    this.mcpToolPrefix = (typeof options.mcpToolPrefix === 'string' && options.mcpToolPrefix.trim())
+      ? options.mcpToolPrefix.trim()
+      : (process.env.MCP_TOOL_PREFIX?.trim() || 'cloud')
   }
 
   publicToolName(toolName) {
@@ -444,6 +444,9 @@ export class OpenAiCompatibleProxyLlmAdapter extends LlmAdapter {
 
     let fullText = ''
     let startedText = false
+    let nextBlockIndex = 0
+    const toolCallsByIndex = new Map()
+    let usage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 }
     const reader = res.body.getReader()
     const decoder = new TextDecoder()
     let buffer = ''
@@ -462,23 +465,75 @@ export class OpenAiCompatibleProxyLlmAdapter extends LlmAdapter {
         const payload = line.slice(5).trim()
         if (payload === '[DONE]') continue
         const parsed = JSON.parse(payload)
+        if (parsed.usage && typeof parsed.usage === 'object') {
+          const u = parsed.usage
+          const inputTokens = Number(u.prompt_tokens ?? u.input_tokens ?? u.inputTokens ?? 0)
+          const outputTokens = Number(u.completion_tokens ?? u.output_tokens ?? u.outputTokens ?? 0)
+          const totalTokens = Number(u.total_tokens ?? u.totalTokens ?? (inputTokens + outputTokens))
+          usage = {
+            inputTokens: Number.isFinite(inputTokens) && inputTokens >= 0 ? inputTokens : 0,
+            outputTokens: Number.isFinite(outputTokens) && outputTokens >= 0 ? outputTokens : 0,
+            totalTokens: Number.isFinite(totalTokens) && totalTokens >= 0 ? totalTokens : 0,
+          }
+        }
         const delta = parsed.choices?.[0]?.delta
         if (delta?.content) {
           if (!startedText) {
             startedText = true
-            yield { type: 'block-start', index: 0, blockType: 'text' }
+            yield { type: 'block-start', index: nextBlockIndex, blockType: 'text' }
           }
           fullText += delta.content
-          yield { type: 'text-delta', index: 0, text: delta.content }
+          yield { type: 'text-delta', index: nextBlockIndex, text: delta.content }
+        }
+        if (Array.isArray(delta?.tool_calls)) {
+          if (startedText) {
+            yield { type: 'block-end', index: nextBlockIndex, block: { type: 'text', text: fullText } }
+            startedText = false
+            nextBlockIndex += 1
+          }
+          for (const tc of delta.tool_calls) {
+            const key = Number.isInteger(tc.index) ? tc.index : 0
+            let acc = toolCallsByIndex.get(key)
+            if (!acc) {
+              acc = {
+                blockIndex: nextBlockIndex++,
+                id: tc.id || `call_${randomUUID().slice(0, 8)}`,
+                name: tc.function?.name || '',
+                arguments: '',
+              }
+              toolCallsByIndex.set(key, acc)
+              yield { type: 'block-start', index: acc.blockIndex, blockType: 'tool-call' }
+            }
+            if (tc.id) acc.id = tc.id
+            if (tc.function?.name) acc.name = tc.function.name
+            const argsDelta = typeof tc.function?.arguments === 'string' ? tc.function.arguments : ''
+            if (argsDelta) {
+              acc.arguments += argsDelta
+              yield {
+                type: 'tool-call-delta',
+                index: acc.blockIndex,
+                id: acc.id,
+                name: acc.name,
+                argumentsDelta: argsDelta,
+              }
+            }
+          }
         }
       }
     }
 
     if (startedText) {
-      yield { type: 'block-end', index: 0, block: { type: 'text', text: fullText } }
+      yield { type: 'block-end', index: nextBlockIndex, block: { type: 'text', text: fullText } }
     }
-    yield { type: 'usage', usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 } }
-    yield { type: 'finish', reason: { kind: 'stop' } }
+    for (const acc of toolCallsByIndex.values()) {
+      yield {
+        type: 'block-end',
+        index: acc.blockIndex,
+        block: { type: 'tool-call', id: acc.id, name: acc.name, arguments: acc.arguments || '{}' },
+      }
+    }
+    yield { type: 'usage', usage }
+    yield { type: 'finish', reason: { kind: toolCallsByIndex.size > 0 ? 'tool-calls' : 'stop' } }
   }
 }
 

@@ -6,12 +6,13 @@
 
 - **极简只读容器**：基于 `node:22-alpine`，构建期通过 `scripts/stage-runtime.mjs` 自动推导并打包真实运行时闭包（~32 个包），支持 `--read-only` 根文件系统与 `512m` 内存上限。
 - **多租户强隔离与韧性**：
-  - 每次 Turn 强校验 `tenantId`（fail-closed）；跨租户复用 live handle 直接返回 `403 TENANT_MISMATCH`；
+  - 每次 Turn 强校验 `tenantId`（fail-closed）；跨租户复用 live handle 或跨租户取消会话直接返回 `403 TENANT_MISMATCH`；
+  - 启动期默认强制要求 `WORKER_INTERNAL_SECRET`（fail-closed，支持 `WORKER_INTERNAL_SECONDARY_SECRET` 双密钥零停机轮换；仅本机调试可显式 `ALLOW_INSECURE_NO_SECRET=true`）；
   - 同会话并发保护（`409 SESSION_BUSY`）、1 MiB 请求体硬上限（`413 PAYLOAD_TOO_LARGE`）；
-  - 3s 租约心跳续租、失租自中止（`LEASE_LOST`）、远端协作取消（`cancelled_remotely`）、60s 空闲自动驱逐、25s `SIGTERM` 优雅排空。
-- **零私钥、零工具硬编码**：
+  - 3s 租约心跳续租、失租自中止（`LEASE_LOST`）、远端协作取消（`cancelled_remotely`）、60s 空闲自动驱逐、25s `SIGTERM` 优雅排空；`turn_ended` 帧附带聚合 `usage`（token / 步数 / 工具调用数）。
+- **零私钥、零业务工具硬编码**：
   - 所有 LLM 请求通过 `cloud-proxy` 走控制面内部代理，容器内不保存任何上游 Provider Key；
-  - 业务工具按 Turn 动态从控制面 `/mcp` 发现与调用（附带当前 Turn 的短时委托 JWT）。
+  - 业务工具按 Turn 动态从控制面 `/mcp` 发现与调用（默认前缀 `cloud`，支持 `MCP_TOOL_PREFIX` 与 Turn 级 `delegatedAuth.mcpToolPrefix` 覆盖，并统一透传 `X-Tenant-Id` / `X-Agent-Session-Id` / `X-Agent-Turn-Id` / `X-Request-Id` / `X-Allowed-Domains`）。
 - **原生云端只读 Skill 渐进式披露**：
   - Turn 载荷仅注入轻量 `availableSkills` 摘要，模型按需通过 `load_skill` / `read_skill_resource` 向控制面拉取 `SKILL.md` 与白名单参考资料；Worker 零 Volume 挂载、零路径穿越风险。
 - **可选虚拟工作区 VFS 桥接**：

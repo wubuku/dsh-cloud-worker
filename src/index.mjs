@@ -31,7 +31,27 @@ function asPlugin(moduleNamespace) {
   return moduleNamespace.default ?? moduleNamespace
 }
 
+function parseBoolEnv(raw, fallback = false) {
+  if (raw == null || raw === '') return fallback
+  const normalized = String(raw).trim().toLowerCase()
+  if (normalized === 'true' || normalized === '1' || normalized === 'yes') return true
+  if (normalized === 'false' || normalized === '0' || normalized === 'no') return false
+  return fallback
+}
+
 export async function startCloudWorker(options = {}) {
+  const internalSecret = options.internalSecret ?? process.env.WORKER_INTERNAL_SECRET ?? ''
+  const internalSecondarySecret = options.internalSecondarySecret ?? process.env.WORKER_INTERNAL_SECONDARY_SECRET ?? ''
+  const allowInsecureNoSecret = options.allowInsecureNoSecret ?? parseBoolEnv(process.env.ALLOW_INSECURE_NO_SECRET, false)
+  const mcpToolPrefix = options.mcpToolPrefix ?? process.env.MCP_TOOL_PREFIX ?? 'cloud'
+  const enableVideoProposalTool = options.enableVideoProposalTool ?? parseBoolEnv(process.env.ENABLE_VIDEO_PROPOSAL_TOOL, false)
+
+  if (!String(internalSecret).trim() && !allowInsecureNoSecret) {
+    throw new Error(
+      'WORKER_INTERNAL_SECRET is required (fail-closed). Set WORKER_INTERNAL_SECRET or explicitly set ALLOW_INSECURE_NO_SECRET=true for local development.',
+    )
+  }
+
   const ctx = new Context()
 
   await ctx.plugin(asPlugin(timerPlugin))
@@ -64,7 +84,7 @@ export async function startCloudWorker(options = {}) {
     apply(c) {
       persistence = applySessionHttp(c, {
         baseUrl: options.persistenceBaseUrl ?? process.env.PERSISTENCE_BASE_URL,
-        internalSecret: options.internalSecret ?? process.env.WORKER_INTERNAL_SECRET,
+        internalSecret,
         workerId: options.workerId ?? process.env.WORKER_ID,
         leaseRenewIntervalMs: options.leaseRenewIntervalMs,
         fetchImpl: options.fetchImpl,
@@ -78,9 +98,9 @@ export async function startCloudWorker(options = {}) {
     apply(c) {
       llmState = applyLlmAdapters(c, {
         proxyBaseUrl: options.llmProxyBaseUrl ?? process.env.LLM_PROXY_BASE_URL,
-        mcpToolPrefix: options.mcpToolPrefix ?? process.env.MCP_TOOL_PREFIX,
+        mcpToolPrefix,
         // v0.1.1：LLM 代理同时携带 Worker 共享密钥，控制面无需再信任用户委托 JWT。
-        internalSecret: options.internalSecret ?? process.env.WORKER_INTERNAL_SECRET ?? '',
+        internalSecret,
         fetchImpl: options.fetchImpl,
       })
     },
@@ -89,7 +109,9 @@ export async function startCloudWorker(options = {}) {
   const worker = new CloudHttpWorker(ctx, {
     port: options.port ?? Number(process.env.WORKER_PORT ?? 3100),
     host: options.host ?? process.env.WORKER_HOST ?? '0.0.0.0',
-    internalSecret: options.internalSecret ?? process.env.WORKER_INTERNAL_SECRET ?? '',
+    internalSecret,
+    internalSecondarySecret,
+    allowInsecureNoSecret,
     idleEvictMs: options.idleEvictMs ?? Number(process.env.IDLE_EVICT_MS ?? 60_000),
     gracefulShutdownMs: options.gracefulShutdownMs ?? Number(process.env.GRACEFUL_SHUTDOWN_MS ?? 25_000),
     maxBodyBytes: options.maxBodyBytes ?? Number(process.env.MAX_BODY_BYTES ?? 1_048_576),
@@ -98,7 +120,8 @@ export async function startCloudWorker(options = {}) {
     llmProxyBaseUrl: options.llmProxyBaseUrl ?? process.env.LLM_PROXY_BASE_URL ?? '',
     skillsBaseUrl: options.skillsBaseUrl ?? process.env.SKILLS_BASE_URL,
     vfsBaseUrl: options.vfsBaseUrl ?? process.env.VFS_BASE_URL,
-    mcpToolPrefix: options.mcpToolPrefix ?? process.env.MCP_TOOL_PREFIX ?? 'scenemill',
+    mcpToolPrefix,
+    enableVideoProposalTool,
     tokenRefreshLeadMs: options.tokenRefreshLeadMs,
     minRefreshDelayMs: options.minRefreshDelayMs,
     tokenRefreshTimeoutMs: options.tokenRefreshTimeoutMs,

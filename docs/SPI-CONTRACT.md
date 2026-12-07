@@ -10,8 +10,10 @@
 |---|---|---|
 | `GET /internal/v1/health` | 无（内网探活） | 返回 `200 { status: "UP", activeTurns, activeHandles, rssBytes, idleSinceMs }`；优雅排空期间返回 `503 { status: "DRAINING", ... }` |
 | `GET /internal/v1/metrics` | 无（内网抓取） | Prometheus 文本指标：`dsh_cloud_worker_active_turns`、`dsh_cloud_worker_active_handles`、`dsh_cloud_worker_rss_bytes`、`dsh_cloud_worker_heap_used_bytes`、`dsh_cloud_worker_draining` |
-| `POST /internal/v1/turns` | `X-Internal-Worker-Secret` | 创建或恢复会话并执行一轮 Turn，响应 `application/x-ndjson` 流式帧 |
-| `POST /internal/v1/sessions/:id/cancel` | `X-Internal-Worker-Secret` | 协作取消指定会话当前运行中的 Turn 并刷盘 |
+| `POST /internal/v1/turns` | `X-Internal-Worker-Secret`（主/备双密钥 fail-closed） | 创建或恢复会话并执行一轮 Turn，响应 `application/x-ndjson` 流式帧 |
+| `POST /internal/v1/sessions/:id/cancel` | `X-Internal-Worker-Secret` + 推荐必填 `X-Tenant-Id` | 协作取消指定会话当前运行中的 Turn 并刷盘；携带 `X-Tenant-Id` 与会话归属租户不匹配时返回 `403 TENANT_MISMATCH` 且不中断会话（未传头暂保留兼容并输出 deprecation 日志，下一 minor 计划收紧为强必填） |
+
+> **启动期密钥 fail-closed 与双密钥轮换**：默认要求配置 `WORKER_INTERNAL_SECRET`（缺失直接拒绝启动；仅本机开发/单测可显式设置 `ALLOW_INSECURE_NO_SECRET=true`）。支持可选 `WORKER_INTERNAL_SECONDARY_SECRET` 实现零停机轮换：入站请求匹配主/备任一密钥即放行，出站反向回调始终使用主密钥。
 
 ### 1.1 `POST /internal/v1/turns` 请求体
 
@@ -24,6 +26,7 @@
   "turnId": "trn_xxx",
   "preset": "default",
   "permissionMode": "request_approval",
+  "enableVideoProposalTool": false,
   "provider": "cloud-proxy",
   "model": "public-model-id",
   "prompt": { "text": "帮我按规范检查并整理当前工作区资料" },
@@ -46,6 +49,7 @@
   "delegatedAuth": {
     "mcpEndpoint": "http://api-server:8080/mcp",
     "mcpToken": "<short-lived delegated JWT>",
+    "mcpToolPrefix": "cloud",
     "allowedDomains": ["domain_a", "domain_b"],
     "llmProxyUrl": "http://api-server:8080/internal/agent/llm",
     "llmToken": "<delegated token>",
@@ -57,6 +61,9 @@
 }
 ```
 
+- `enableVideoProposalTool`（可选布尔）：是否在本会话中注册高成本视频确认提案工具 `propose_video_generation`，未传时回退环境变量 `ENABLE_VIDEO_PROPOSAL_TOOL`（默认 `false`，不注册）。
+- `delegatedAuth.mcpToolPrefix`（可选字符串）：覆盖本次 Turn 的 MCP 公开工具前缀（格式化为 `mcp__<prefix>__<rawName>`），未传时回退 `MCP_TOOL_PREFIX`（默认 `cloud`）。同会话切换前缀或 `enableVideoProposalTool` 时，Worker 自动驱逐并重建句柄防止工具集串味。
+
 ### 1.2 NDJSON 响应帧
 
 每行一个 JSON 对象：
@@ -65,7 +72,7 @@
 - `{ "type": "tool_call", "seq", "callId", "name", "args" }`
 - `{ "type": "tool_result", "seq", "callId", "isError" }`
 - `{ "type": "approval_required", "proposal": { ... } }`
-- `{ "type": "turn_ended", "sessionId", "seq", "reason", "lastDurableSeq", "proposals" }`（常见 `reason`：`completed`、`cancelled_remotely`、`wall_clock_timeout`、`worker_draining`）
+- `{ "type": "turn_ended", "sessionId", "seq", "reason", "lastDurableSeq", "proposals", "usage": { "inputTokens", "outputTokens", "totalTokens", "steps", "toolCalls" } }`（常见 `reason`：`completed`、`cancelled_remotely`、`wall_clock_timeout`、`worker_draining`）
 - `{ "type": "turn_error", "sessionId", "code", "message" }`（如 `LEASE_LOST`、`AUTH_REJECTED`、`WORKER_ERROR`）
 
 错误 HTTP 状态码：`400`（缺 `tenantId`）、`401`（密钥不匹配）、`403`（`TENANT_MISMATCH`）、`409`（`SESSION_BUSY`）、`413`（超过 `MAX_BODY_BYTES` 1 MiB）、`503`（`WORKER_DRAINING`）。
@@ -106,7 +113,11 @@
 
 ### 2.4 业务工具执行（`delegatedAuth.mcpEndpoint`）
 
-- 标准 JSON-RPC 2.0 Streamable HTTP MCP：`tools/list` + `tools/call`，携带当前 Turn 的 `Authorization: Bearer <mcpToken>` 与 `X-Allowed-Domains`。
+- 标准 JSON-RPC 2.0 Streamable HTTP MCP：`tools/list` 与 `tools/call`（含 `401` 刷新重试后的二次调用）均统一携带：
+  - `Authorization: Bearer <mcpToken>`
+  - `X-Tenant-Id`、`X-Agent-Session-Id`、`X-Agent-Turn-Id`、`X-Request-Id`（非空时透传）
+  - `X-Allowed-Domains`（`allowedDomains` 非空时以逗号拼接）
+- 公开工具名按 `mcp__<prefix>__<rawName>` 格式化，默认前缀 `cloud`，支持 `MCP_TOOL_PREFIX` 与 Turn 级 `delegatedAuth.mcpToolPrefix` 覆盖。
 - 若 `tools/call` 返回 `401` 且当前 Turn 配置了滚动续签，Worker 会触发一次单飞按需刷新并重试该次调用。
 
 ### 2.5 项目虚拟工作区（`VFS_BASE_URL` 或 `delegatedAuth.vfsBaseUrl`）

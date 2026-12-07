@@ -1,21 +1,49 @@
 /**
- * Per-Agent Scoped MCP Tool & Tier-2 Proposal Bridge (`dsh-cloud-tool-bridge`).
+ * Per-Agent Scoped MCP Tool & Optional Tier-2 Proposal Bridge (`dsh-cloud-tool-bridge`).
  *
  * - Tier 1 tools: call the control plane's Stateless Streamable HTTP MCP Server (`/mcp`)
- *   using the CURRENT Turn's short-lived delegated token (`turnAuthRef.current`),
- *   so reused live AgentHandles never invoke `/mcp` with an expired Turn-1 token.
- * - Tier 2 tools (`propose_video_generation`): persist a durable `agent_proposal`
- *   in the control plane via `POST /internal/v1/persistence/proposals`, emit
- *   `approval_required`, and call `exec.concludeTurn()` to end the turn cleanly.
+ *   using the CURRENT Turn's short-lived delegated token (`turnAuthRef.current`) and
+ *   Turn scope headers (`turnScopeRef.current`), so reused live AgentHandles never
+ *   invoke `/mcp` with stale credentials or missing binding headers.
+ * - Optional Tier 2 tool (`propose_video_generation`): registered ONLY when
+ *   `enableVideoProposalTool === true`. Persists a durable proposal via
+ *   `POST /internal/v1/persistence/proposals`, emits `approval_required`, and calls
+ *   `exec.concludeTurn()` to end the turn cleanly.
  */
 
 import { randomUUID } from 'node:crypto'
 
+export function buildMcpHeaders({ mcpToken, allowedDomains, toolPrefix, turnScope }) {
+  const headers = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json, text/event-stream',
+    Authorization: `Bearer ${mcpToken}`,
+  }
+  if (turnScope?.tenantId) headers['X-Tenant-Id'] = String(turnScope.tenantId)
+  if (turnScope?.sessionId) headers['X-Agent-Session-Id'] = String(turnScope.sessionId)
+  if (turnScope?.turnId) headers['X-Agent-Turn-Id'] = String(turnScope.turnId)
+  if (turnScope?.requestId) headers['X-Request-Id'] = String(turnScope.requestId)
+
+  const domains = Array.isArray(allowedDomains) && allowedDomains.length > 0
+    ? allowedDomains
+    : (Array.isArray(turnScope?.allowedDomains) ? turnScope.allowedDomains : [])
+  if (domains.length > 0) {
+    const joined = domains.join(',')
+    headers['X-Allowed-Domains'] = joined
+    if (toolPrefix === 'scenemill') {
+      headers['X-SceneMill-Allowed-Domains'] = joined
+    }
+  }
+  return headers
+}
+
 export async function registerScopedMcpTools(agentCtx, options) {
   const {
     turnAuthRef,
+    turnScopeRef,
     allowedDomains = [],
-    toolPrefix = 'scenemill',
+    toolPrefix = 'cloud',
+    enableVideoProposalTool = false,
     persistenceBaseUrl,
     internalSecret,
     fetchImpl = globalThis.fetch,
@@ -23,12 +51,14 @@ export async function registerScopedMcpTools(agentCtx, options) {
   } = options
 
   const initialAuth = turnAuthRef?.current
-  const discoveredTools = await discoverMcpTools(
-    initialAuth?.mcpEndpoint,
-    initialAuth?.mcpToken,
+  const discoveredTools = await discoverMcpTools({
+    mcpEndpoint: initialAuth?.mcpEndpoint,
+    mcpToken: initialAuth?.mcpToken,
     allowedDomains,
+    toolPrefix,
+    turnScope: turnScopeRef?.current,
     fetchImpl,
-  )
+  })
   const disposers = []
 
   for (const rawTool of discoveredTools) {
@@ -51,14 +81,41 @@ export async function registerScopedMcpTools(agentCtx, options) {
         if (!auth?.mcpEndpoint || !auth?.mcpToken) {
           throw new Error('Missing active Turn delegated MCP credentials (fail-closed)')
         }
+        const currentScope = turnScopeRef?.current
+        const activeDomains = Array.isArray(auth.allowedDomains) && auth.allowedDomains.length > 0
+          ? auth.allowedDomains
+          : allowedDomains
         try {
-          return await callMcpTool(auth.mcpEndpoint, auth.mcpToken, rawTool.name, args, exec.signal, fetchImpl)
+          return await callMcpTool({
+            mcpEndpoint: auth.mcpEndpoint,
+            mcpToken: auth.mcpToken,
+            toolName: rawTool.name,
+            args,
+            allowedDomains: activeDomains,
+            toolPrefix,
+            turnScope: currentScope,
+            signal: exec.signal,
+            fetchImpl,
+          })
         } catch (err) {
           if (err?.status === 401 && typeof turnAuthRef?.refresh === 'function') {
             const refreshed = await turnAuthRef.refresh()
             const latest = turnAuthRef.current
             if (refreshed === true && latest?.mcpEndpoint && latest?.mcpToken) {
-              return await callMcpTool(latest.mcpEndpoint, latest.mcpToken, rawTool.name, args, exec.signal, fetchImpl)
+              const latestDomains = Array.isArray(latest.allowedDomains) && latest.allowedDomains.length > 0
+                ? latest.allowedDomains
+                : activeDomains
+              return await callMcpTool({
+                mcpEndpoint: latest.mcpEndpoint,
+                mcpToken: latest.mcpToken,
+                toolName: rawTool.name,
+                args,
+                allowedDomains: latestDomains,
+                toolPrefix,
+                turnScope: turnScopeRef?.current ?? currentScope,
+                signal: exec.signal,
+                fetchImpl,
+              })
             }
           }
           throw err
@@ -68,93 +125,97 @@ export async function registerScopedMcpTools(agentCtx, options) {
     disposers.push(dispose)
   }
 
-  // Tier 2 proposal tool for costly media/irreversible actions:
-  // Enforces "at most one provider create per explicit human confirmation".
-  const disposeProposal = agentCtx.tools.register({
-    name: 'propose_video_generation',
-    description:
-      'Create a structured video generation proposal for explicit human confirmation. ' +
-      'NEVER submits to the video provider directly; concludes the current turn so the UI can show a Confirm button.',
-    parameters: {
-      type: 'object',
-      required: ['storyboardPanelId', 'publicModelId', 'durationSeconds', 'visualPrompt'],
-      properties: {
-        storyboardPanelId: { type: 'string' },
-        publicModelId: { type: 'string' },
-        durationSeconds: { type: 'integer', minimum: 1, maximum: 15 },
-        visualPrompt: { type: 'string' },
-      },
-    },
-    output: {
-      schema: {
+  // Optional Tier 2 proposal tool for costly media/irreversible actions:
+  // Registered ONLY when explicitly enabled (`ENABLE_VIDEO_PROPOSAL_TOOL=true` or Turn override).
+  if (enableVideoProposalTool === true) {
+    const disposeProposal = agentCtx.tools.register({
+      name: 'propose_video_generation',
+      description:
+        'Create a structured video generation proposal for explicit human confirmation. ' +
+        'NEVER submits to the video provider directly; concludes the current turn so the UI can show a Confirm button.',
+      parameters: {
         type: 'object',
-        required: ['proposalId', 'status', 'storyboardPanelId', 'publicModelId'],
+        required: ['storyboardPanelId', 'publicModelId', 'durationSeconds', 'visualPrompt'],
         properties: {
-          proposalId: { type: 'string' },
-          status: { type: 'string' },
           storyboardPanelId: { type: 'string' },
           publicModelId: { type: 'string' },
+          durationSeconds: { type: 'integer', minimum: 1, maximum: 15 },
+          visualPrompt: { type: 'string' },
         },
       },
-      render(_args, value) {
-        return [{
-          type: 'text',
-          text: `已生成视频提交确认提案（proposalId=${value.proposalId}），预计消耗 ${value.estimatedCredits ?? '待核算'} credits，等待用户在界面确认后执行。`,
-        }]
-      },
-    },
-    async execute(args, exec) {
-      const auth = turnAuthRef?.current
-      let proposalId = `prop_${randomUUID().slice(0, 10)}`
-      let estimatedCredits = null
-
-      if (persistenceBaseUrl && auth?.mcpToken) {
-        const persisted = await persistProposal({
-          persistenceBaseUrl,
-          internalSecret,
-          delegatedToken: auth.mcpToken,
-          payload: {
-            storyboardPanelId: args.storyboardPanelId,
-            publicModelId: args.publicModelId,
-            durationSeconds: args.durationSeconds,
-            visualPrompt: args.visualPrompt,
+      output: {
+        schema: {
+          type: 'object',
+          required: ['proposalId', 'status', 'storyboardPanelId', 'publicModelId'],
+          properties: {
+            proposalId: { type: 'string' },
+            status: { type: 'string' },
+            storyboardPanelId: { type: 'string' },
+            publicModelId: { type: 'string' },
           },
-          signal: exec.signal,
-          fetchImpl,
-        })
-        proposalId = persisted.proposalId
-        estimatedCredits = persisted.estimatedCredits
-      }
+        },
+        render(_args, value) {
+          return [{
+            type: 'text',
+            text: `已生成视频提交确认提案（proposalId=${value.proposalId}），预计消耗 ${value.estimatedCredits ?? '待核算'} credits，等待用户在界面确认后执行。`,
+          }]
+        },
+      },
+      async execute(args, exec) {
+        const auth = turnAuthRef?.current
+        let proposalId = `prop_${randomUUID().slice(0, 10)}`
+        let estimatedCredits = null
 
-      const proposal = {
-        proposalId,
-        status: 'AWAITING_HUMAN_CONFIRMATION',
-        action: 'video_submit',
-        storyboardPanelId: args.storyboardPanelId,
-        publicModelId: args.publicModelId,
-        durationSeconds: args.durationSeconds,
-        visualPrompt: args.visualPrompt,
-        estimatedCredits,
-      }
-      onProposal?.(proposal)
-      exec.concludeTurn()
-      return proposal
-    },
-  })
-  disposers.push(disposeProposal)
+        if (persistenceBaseUrl && auth?.mcpToken) {
+          const persisted = await persistProposal({
+            persistenceBaseUrl,
+            internalSecret,
+            delegatedToken: auth.mcpToken,
+            tenantId: turnScopeRef?.current?.tenantId,
+            payload: {
+              storyboardPanelId: args.storyboardPanelId,
+              publicModelId: args.publicModelId,
+              durationSeconds: args.durationSeconds,
+              visualPrompt: args.visualPrompt,
+            },
+            signal: exec.signal,
+            fetchImpl,
+          })
+          proposalId = persisted.proposalId
+          estimatedCredits = persisted.estimatedCredits
+        }
+
+        const proposal = {
+          proposalId,
+          status: 'AWAITING_HUMAN_CONFIRMATION',
+          action: 'video_submit',
+          storyboardPanelId: args.storyboardPanelId,
+          publicModelId: args.publicModelId,
+          durationSeconds: args.durationSeconds,
+          visualPrompt: args.visualPrompt,
+          estimatedCredits,
+        }
+        onProposal?.(proposal)
+        exec.concludeTurn()
+        return proposal
+      },
+    })
+    disposers.push(disposeProposal)
+  }
 
   return () => {
     for (const d of disposers) d()
   }
 }
 
-async function persistProposal({ persistenceBaseUrl, internalSecret, delegatedToken, payload, signal, fetchImpl }) {
+async function persistProposal({ persistenceBaseUrl, internalSecret, delegatedToken, tenantId, payload, signal, fetchImpl }) {
   const url = `${persistenceBaseUrl.replace(/\/+$/, '')}/proposals`
   const res = await fetchImpl(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       'X-Internal-Worker-Secret': internalSecret || '',
+      ...(tenantId ? { 'X-Tenant-Id': String(tenantId) } : {}),
       'X-Delegated-Token': delegatedToken,
     },
     body: JSON.stringify({ actionType: 'video_submit', payload }),
@@ -166,17 +227,9 @@ async function persistProposal({ persistenceBaseUrl, internalSecret, delegatedTo
   return res.json()
 }
 
-async function discoverMcpTools(mcpEndpoint, mcpToken, allowedDomains, fetchImpl) {
+async function discoverMcpTools({ mcpEndpoint, mcpToken, allowedDomains, toolPrefix, turnScope, fetchImpl }) {
   if (!mcpEndpoint) return []
-  const headers = {
-    'Content-Type': 'application/json',
-    Accept: 'application/json, text/event-stream',
-    Authorization: `Bearer ${mcpToken}`,
-  }
-  if (Array.isArray(allowedDomains) && allowedDomains.length > 0) {
-    headers['X-Allowed-Domains'] = allowedDomains.join(',')
-    headers['X-SceneMill-Allowed-Domains'] = allowedDomains.join(',')
-  }
+  const headers = buildMcpHeaders({ mcpToken, allowedDomains, toolPrefix, turnScope })
   let res
   try {
     res = await fetchImpl(mcpEndpoint, {
@@ -205,14 +258,11 @@ async function discoverMcpTools(mcpEndpoint, mcpToken, allowedDomains, fetchImpl
   return body.result?.tools ?? []
 }
 
-async function callMcpTool(mcpEndpoint, mcpToken, toolName, args, signal, fetchImpl) {
+async function callMcpTool({ mcpEndpoint, mcpToken, toolName, args, allowedDomains, toolPrefix, turnScope, signal, fetchImpl }) {
+  const headers = buildMcpHeaders({ mcpToken, allowedDomains, toolPrefix, turnScope })
   const res = await fetchImpl(mcpEndpoint, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'application/json, text/event-stream',
-      Authorization: `Bearer ${mcpToken}`,
-    },
+    headers,
     body: JSON.stringify({
       jsonrpc: '2.0',
       id: `call_${randomUUID().slice(0, 8)}`,

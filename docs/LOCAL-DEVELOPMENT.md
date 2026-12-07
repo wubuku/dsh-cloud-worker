@@ -44,8 +44,9 @@ Docker 模式中，Worker 容器访问宿主机控制面时不要使用 `localho
 export DSH_INTERNAL_SECRET="$(openssl rand -hex 32)"
 ```
 
-Worker 的受保护端点、持久化回调、LLM 回调和 Skill 回调使用同一个
+Worker 的受保护端点、持久化回调、LLM 回调、Skill 回调与 VFS 回调使用同一个
 `WORKER_INTERNAL_SECRET`，通过 `X-Internal-Worker-Secret` 传递。控制面必须用同一值校验。
+Worker 启动期默认对空密钥 **fail-closed 拒绝启动**；如需零停机轮换可同时配置 `WORKER_INTERNAL_SECONDARY_SECRET`；仅本机无密钥调试或单测时可显式设置 `ALLOW_INSECURE_NO_SECRET=true`。
 
 不要把 Worker 端口暴露到不受信任网络。`GET /internal/v1/health` 与
 `GET /internal/v1/metrics` 当前是本地运维端点，不要求密钥。
@@ -54,9 +55,11 @@ Worker 的受保护端点、持久化回调、LLM 回调和 Skill 回调使用�
 
 | 变量 | 说明 |
 | --- | --- |
-| `WORKER_INTERNAL_SECRET` | Worker 与控制面共享的内部密钥 |
+| `WORKER_INTERNAL_SECRET` | Worker 与控制面共享的主内部密钥（默认必填，缺省拒绝启动） |
+| `WORKER_INTERNAL_SECONDARY_SECRET` | 可选备用内部密钥，用于零停机密钥轮换（入站接受主/备任一密钥，出站回调始终使用主密钥） |
+| `ALLOW_INSECURE_NO_SECRET` | 默认 `false`；仅本机无密钥调试或单测可显式设为 `true` |
 | `WORKER_PORT` | 容器/进程监听端口，默认 `3100` |
-| `WORKER_HOST` | 监听地址，默认 `0.0.0.0`；本机源码调试可设为 `127.0.0.1` |
+| `WORKER_HOST` | 监听地址，默认 `0.0.0.0`；本机源码调试可设为回环地址 |
 | `WORKER_ID` | 多 Worker 部署时的实例标识，默认 `dsh-cloud-worker-1` |
 | `PERSISTENCE_BASE_URL` | 控制面会话、事件、租约、提案回调基址 |
 | `LLM_PROXY_BASE_URL` | 控制面 LLM 代理基址；Worker 调用 `{base}/v1/chat/completions` |
@@ -64,7 +67,8 @@ Worker 的受保护端点、持久化回调、LLM 回调和 Skill 回调使用�
 | `VFS_BASE_URL` | 虚拟工作区 VFS 回调基址（可选）；Turn 内可用 `delegatedAuth.vfsBaseUrl` 覆盖 |
 | `DEFAULT_LLM_PROVIDER` | `cloud-proxy` 使用控制面代理；`cloud-demo` 使用离线确定性适配器 |
 | `DEFAULT_LLM_MODEL` | 默认模型标识 |
-| `MCP_TOOL_PREFIX` | 离线确定性适配器使用的公开工具前缀；生产 MCP 工具名由 MCP `tools/list` 返回 |
+| `MCP_TOOL_PREFIX` | MCP 公开工具前缀，默认 `cloud`；Turn 内可用 `delegatedAuth.mcpToolPrefix` 覆盖 |
+| `ENABLE_VIDEO_PROPOSAL_TOOL` | 默认 `false`；仅在需要内置视频确认提案工具时设为 `true`（也可由 Turn 载荷 `enableVideoProposalTool` 覆盖） |
 | `IDLE_EVICT_MS` | 空闲会话驱逐间隔，默认 `60000` |
 | `LEASE_RENEW_INTERVAL_MS` | 租约心跳间隔，默认 `3000` |
 | `GRACEFUL_SHUTDOWN_MS` | 收到 `SIGTERM` 后的排空窗口，默认 `25000` |

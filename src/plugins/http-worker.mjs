@@ -62,13 +62,20 @@ class PayloadTooLargeError extends Error {
   }
 }
 
-function secretsMatch(expected, actual) {
-  if (!expected || !expected.trim()) return true
+function secretsMatch(expectedSecrets, actual) {
+  const candidates = (Array.isArray(expectedSecrets) ? expectedSecrets : [expectedSecrets])
+    .filter((value) => typeof value === 'string' && value.trim().length > 0)
+  if (candidates.length === 0) return false
   if (typeof actual !== 'string' || actual.length === 0) return false
-  const a = Buffer.from(expected, 'utf8')
-  const b = Buffer.from(actual, 'utf8')
-  if (a.length !== b.length) return false
-  return timingSafeEqual(a, b)
+  const actualBuf = Buffer.from(actual, 'utf8')
+  let matched = false
+  for (const expected of candidates) {
+    const expectedBuf = Buffer.from(expected, 'utf8')
+    if (expectedBuf.length === actualBuf.length && timingSafeEqual(expectedBuf, actualBuf)) {
+      matched = true
+    }
+  }
+  return matched
 }
 
 /**
@@ -80,6 +87,11 @@ function safeTimingMs(value, fallbackMs) {
   const parsed = Number(value)
   if (value == null || value === '' || !Number.isFinite(parsed) || parsed < 0) return fallbackMs
   return parsed
+}
+
+function nonNegativeNumber(value) {
+  const parsed = Number(value)
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0
 }
 
 export class CloudHttpWorker {
@@ -95,7 +107,14 @@ export class CloudHttpWorker {
     this.ctx = ctx
     this.port = config.port ?? 3100
     this.host = config.host ?? '0.0.0.0'
-    this.internalSecret = config.internalSecret
+    this.internalSecret = typeof config.internalSecret === 'string' ? config.internalSecret.trim() : ''
+    this.internalSecondarySecret = typeof config.internalSecondarySecret === 'string' ? config.internalSecondarySecret.trim() : ''
+    this.allowInsecureNoSecret = Boolean(config.allowInsecureNoSecret)
+    if (!this.internalSecret && !this.allowInsecureNoSecret) {
+      throw new Error(
+        'WORKER_INTERNAL_SECRET is required (fail-closed). Set WORKER_INTERNAL_SECRET or explicitly set ALLOW_INSECURE_NO_SECRET=true for local development.',
+      )
+    }
     this.idleEvictMs = config.idleEvictMs ?? 60_000
     this.gracefulShutdownMs = config.gracefulShutdownMs ?? DEFAULT_GRACEFUL_SHUTDOWN_MS
     this.maxBodyBytes = config.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES
@@ -104,7 +123,10 @@ export class CloudHttpWorker {
     this.defaultLlmProxyUrl = config.llmProxyBaseUrl ?? ''
     this.skillsBaseUrl = config.skillsBaseUrl ?? ''
     this.vfsBaseUrl = config.vfsBaseUrl ?? ''
-    this.mcpToolPrefix = config.mcpToolPrefix ?? 'scenemill'
+    this.mcpToolPrefix = (typeof config.mcpToolPrefix === 'string' && config.mcpToolPrefix.trim())
+      ? config.mcpToolPrefix.trim()
+      : 'cloud'
+    this.enableVideoProposalTool = Boolean(config.enableVideoProposalTool)
     this.persistence = config.persistence
     this.turnCredentials = config.turnCredentials
     this.fetchImpl = config.fetchImpl ?? globalThis.fetch
@@ -233,7 +255,8 @@ export class CloudHttpWorker {
       return
     }
 
-    if (this.internalSecret && !secretsMatch(this.internalSecret, req.headers['x-internal-worker-secret'])) {
+    if (!this.allowInsecureNoSecret
+        && !secretsMatch([this.internalSecret, this.internalSecondarySecret], req.headers['x-internal-worker-secret'])) {
       res.writeHead(401, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ error: 'unauthorized internal worker call' }))
       return
@@ -259,6 +282,20 @@ export class CloudHttpWorker {
         res.writeHead(404, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ cancelled: false, code: 'NOT_ON_THIS_WORKER', reason: 'session not active on this worker' }))
         return
+      }
+      const reqTenantId = typeof req.headers['x-tenant-id'] === 'string' ? req.headers['x-tenant-id'].trim() : ''
+      if (reqTenantId) {
+        if (reqTenantId !== entry.tenantId) {
+          res.writeHead(403, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({
+            cancelled: false,
+            code: 'TENANT_MISMATCH',
+            message: 'Session belongs to a different tenant',
+          }))
+          return
+        }
+      } else {
+        console.warn(`[dsh-cloud-worker] deprecation: POST /internal/v1/sessions/${sessionId}/cancel called without X-Tenant-Id header`)
       }
       entry.handle.agent.cancel({ kind: 'user', reason: 'Cancelled by user via control plane' })
       await entry.handle.agent.whenIdle()
@@ -351,10 +388,21 @@ export class CloudHttpWorker {
           })
         }
 
+        const mcpToolPrefix = (typeof payload.delegatedAuth?.mcpToolPrefix === 'string' && payload.delegatedAuth.mcpToolPrefix.trim())
+          ? payload.delegatedAuth.mcpToolPrefix.trim()
+          : this.mcpToolPrefix
+        const enableVideoProposalTool = typeof payload.enableVideoProposalTool === 'boolean'
+          ? payload.enableVideoProposalTool
+          : this.enableVideoProposalTool
+        const allowedDomains = Array.isArray(payload.delegatedAuth?.allowedDomains)
+          ? payload.delegatedAuth.allowedDomains
+          : []
+
         entry = await this.#ensureHandle(sessionId, {
           tenantId: payload.tenantId,
           projectId: payload.projectId,
           userId: payload.userId,
+          turnId: payload.turnId,
           provider,
           model,
           preset: payload.preset,
@@ -364,6 +412,8 @@ export class CloudHttpWorker {
           skillsBaseUrl: payload.delegatedAuth?.skillsBaseUrl,
           vfsBaseUrl: payload.delegatedAuth?.vfsBaseUrl,
           permissionMode: payload.permissionMode,
+          mcpToolPrefix,
+          enableVideoProposalTool,
           requestId: payload.requestId,
         })
 
@@ -375,7 +425,10 @@ export class CloudHttpWorker {
           tenantId: payload.tenantId,
           userId: payload.userId,
           projectId: payload.projectId,
+          sessionId,
+          turnId: payload.turnId,
           requestId: payload.requestId,
+          allowedDomains,
           skillsBaseUrl: payload.delegatedAuth?.skillsBaseUrl || this.skillsBaseUrl,
           vfsBaseUrl: payload.delegatedAuth?.vfsBaseUrl || this.vfsBaseUrl,
           workspaceTaskGuidance: payload.workspaceTaskGuidance,
@@ -407,6 +460,13 @@ export class CloudHttpWorker {
         }
 
         let turnEndReason = 'completed'
+        const usage = {
+          inputTokens: 0,
+          outputTokens: 0,
+          totalTokens: 0,
+          steps: 0,
+          toolCalls: 0,
+        }
         const offStream = this.ctx.on('agent/assistant-stream', ({ agent: src, frame }) => {
           if (src.id !== sessionId) return
           if (frame.type === 'chunk' && frame.chunk.type === 'text-delta') {
@@ -417,7 +477,22 @@ export class CloudHttpWorker {
           if (session.id !== sessionId) return
           if (event.type === 'turn/start') {
             writeFrame({ type: 'turn_started', sessionId, seq: event.seq })
+          } else if (event.type === 'step/start') {
+            usage.steps += 1
+          } else if (event.type === 'assistant/message') {
+            const eventUsage = event.data?.usage
+            if (eventUsage && typeof eventUsage === 'object') {
+              const inTok = nonNegativeNumber(eventUsage.inputTokens)
+              const outTok = nonNegativeNumber(eventUsage.outputTokens)
+              const totTok = eventUsage.totalTokens != null
+                ? nonNegativeNumber(eventUsage.totalTokens)
+                : (inTok + outTok)
+              usage.inputTokens += inTok
+              usage.outputTokens += outTok
+              usage.totalTokens += totTok
+            }
           } else if (event.type === 'tool/call') {
+            usage.toolCalls += 1
             writeFrame({ type: 'tool_call', seq: event.seq, callId: event.data.callId, name: event.data.name, args: event.data.arguments })
           } else if (event.type === 'tool/result') {
             writeFrame({
@@ -491,6 +566,7 @@ export class CloudHttpWorker {
             reason: finalReason,
             lastDurableSeq: agent.session.seq - 1,
             proposals,
+            usage,
           })
         }
       } catch (err) {
@@ -700,9 +776,17 @@ export class CloudHttpWorker {
 
   async #ensureHandle(sessionId, opts) {
     const domainKey = [...(opts.delegatedAuth?.allowedDomains ?? [])].sort().join(',')
+    const mcpToolPrefix = opts.mcpToolPrefix || this.mcpToolPrefix
+    const enableVideoProposalTool = Boolean(opts.enableVideoProposalTool)
     const existing = this.#handles.get(sessionId)
     if (existing) {
-      if (existing.domainKey === domainKey && existing.provider === opts.provider && existing.model === opts.model) {
+      if (
+        existing.domainKey === domainKey
+        && existing.provider === opts.provider
+        && existing.model === opts.model
+        && existing.mcpToolPrefix === mcpToolPrefix
+        && existing.enableVideoProposalTool === enableVideoProposalTool
+      ) {
         return existing
       }
       await this.#evictSession(sessionId)
@@ -724,7 +808,10 @@ export class CloudHttpWorker {
         tenantId: opts.tenantId,
         userId: opts.userId,
         projectId: opts.projectId,
+        sessionId,
+        turnId: opts.turnId,
         requestId: opts.requestId,
+        allowedDomains: Array.isArray(opts.delegatedAuth?.allowedDomains) ? opts.delegatedAuth.allowedDomains : [],
         skillsBaseUrl: opts.skillsBaseUrl || this.skillsBaseUrl,
         vfsBaseUrl: opts.vfsBaseUrl || this.vfsBaseUrl,
       },
@@ -734,8 +821,10 @@ export class CloudHttpWorker {
       installAgentBudgetGuard(agentCtx, turnBudget)
       await registerScopedMcpTools(agentCtx, {
         turnAuthRef: turnAuth,
+        turnScopeRef: turnScope,
         allowedDomains: opts.delegatedAuth?.allowedDomains,
-        toolPrefix: this.mcpToolPrefix,
+        toolPrefix: mcpToolPrefix,
+        enableVideoProposalTool,
         persistenceBaseUrl: this.persistence?.baseUrl,
         internalSecret: this.internalSecret,
         fetchImpl: this.fetchImpl,
@@ -785,6 +874,8 @@ export class CloudHttpWorker {
       domainKey,
       provider: opts.provider,
       model: opts.model,
+      mcpToolPrefix,
+      enableVideoProposalTool,
       lastActiveAt: Date.now(),
       evictTimer: undefined,
       turnActive: false,

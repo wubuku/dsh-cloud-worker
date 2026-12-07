@@ -291,7 +291,7 @@ function createInMemoryControlPlaneGateway(options = {}) {
 }
 
 async function startTokenWorker(options = {}) {
-  return startCloudWorker(options)
+  return startCloudWorker({ mcpToolPrefix: 'scenemill', ...options })
 }
 
 const REFRESH_URL = 'http://mock-cp.local/token/refresh'
