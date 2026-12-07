@@ -14,10 +14,12 @@
   ▼
 dsh-cloud-worker（本机 Node 或 Docker，127.0.0.1:3100）
   │
-  ├── PERSISTENCE_BASE_URL   → 控制面会话/事件/租约回调
-  ├── LLM_PROXY_BASE_URL     → 控制面 LLM 代理回调
-  ├── SKILLS_BASE_URL        → 控制面只读 Skill 回调（可选）
-  └── delegatedAuth.mcpEndpoint → 控制 MCP 工具回调
+  ├── PERSISTENCE_BASE_URL          → 控制面会话/事件/租约回调
+  ├── LLM_PROXY_BASE_URL            → 控制面 LLM 代理回调
+  ├── SKILLS_BASE_URL               → 控制面只读 Skill 回调（可选）
+  ├── VFS_BASE_URL                  → 控制面虚拟工作区 VFS 回调（可选）
+  ├── delegatedAuth.tokenRefreshUrl → 控制面委托令牌滚动续签（可选）
+  └── delegatedAuth.mcpEndpoint     → 控制面 MCP 工具回调
 ```
 
 协议字段、回调路径、错误码与 NDJSON 帧的权威定义见
@@ -59,6 +61,7 @@ Worker 的受保护端点、持久化回调、LLM 回调和 Skill 回调使用�
 | `PERSISTENCE_BASE_URL` | 控制面会话、事件、租约、提案回调基址 |
 | `LLM_PROXY_BASE_URL` | 控制面 LLM 代理基址；Worker 调用 `{base}/v1/chat/completions` |
 | `SKILLS_BASE_URL` | 只读 Skill 回调基址；Turn 内可用 `delegatedAuth.skillsBaseUrl` 覆盖 |
+| `VFS_BASE_URL` | 虚拟工作区 VFS 回调基址（可选）；Turn 内可用 `delegatedAuth.vfsBaseUrl` 覆盖 |
 | `DEFAULT_LLM_PROVIDER` | `cloud-proxy` 使用控制面代理；`cloud-demo` 使用离线确定性适配器 |
 | `DEFAULT_LLM_MODEL` | 默认模型标识 |
 | `MCP_TOOL_PREFIX` | 离线确定性适配器使用的公开工具前缀；生产 MCP 工具名由 MCP `tools/list` 返回 |
@@ -79,7 +82,9 @@ Worker 的受保护端点、持久化回调、LLM 回调和 Skill 回调使用�
    `delegatedAuth.llmProxyUrl` 上提供 OpenAI-compatible streaming
    `POST /v1/chat/completions`。
 4. **可选 Skill 回调**：如需只读 Skill，实现 `SKILLS_BASE_URL` 指向的加载接口。
-5. **可选 MCP 回调**：在 Turn 的 `delegatedAuth.mcpEndpoint` 提供 Streamable HTTP
+5. **可选 VFS 回调**：如需虚拟工作区工具（`vfs_*`），实现 `VFS_BASE_URL` 或 `delegatedAuth.vfsBaseUrl` 指向的 `/sessions/:sessionId/vfs/:op` 接口。
+6. **可选委托令牌滚动续签**：若长任务耗时可能超过短时委托 JWT 的 TTL，在 `delegatedAuth` 中下发 `tokenRefreshUrl` 与 `tokenExpiresAt`。
+7. **可选 MCP 回调**：在 Turn 的 `delegatedAuth.mcpEndpoint` 提供 Streamable HTTP
    MCP `tools/list` / `tools/call`。
 
 以下示例假设你的控制面路径是：
@@ -290,7 +295,7 @@ Worker 的控制客户端不限定语言。以下 JSON 保存为 `turn.json`：
 }
 ```
 
-Docker 模式下，`delegatedAuth` 中的 URL 是 **Worker 容器视角**的地址；如果 Java 控制面在宿主机，应改为 `http://host.docker.internal:8080/...`。`LLM_PROXY_BASE_URL` / `SKILLS_BASE_URL` 静态变量同样如此。
+Docker 模式下，`delegatedAuth` 中的 URL 是 **Worker 容器视角**的地址；如果 Java 控制面在宿主机，应改为 `http://host.docker.internal:8080/...`。`LLM_PROXY_BASE_URL` / `SKILLS_BASE_URL` / `VFS_BASE_URL` 静态变量同样如此。如需在本次 Turn 启用虚拟工作区或长任务令牌滚动续签，可在 `delegatedAuth` 中追加 `vfsBaseUrl`、`tokenRefreshUrl` 与 `tokenExpiresAt`（同时在顶层传入 `turnId`，详参 `docs/SPI-CONTRACT.md` §2.5–§2.6）。
 
 发送并流式读取 NDJSON：
 

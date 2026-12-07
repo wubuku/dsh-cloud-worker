@@ -113,7 +113,7 @@ export async function startCloudWorker(options = {}) {
   return { ctx, worker, address, persistence }
 }
 
-// Backward-compatible alias for existing SceneMill callers
+// Legacy backward-compatible alias preserved for early callers
 export const startSceneMillWorker = startCloudWorker
 
 if (import.meta.url === `file://${process.argv[1]}`) {

@@ -22,28 +22,37 @@
   "projectId": "proj-001",
   "sessionId": "ags_xxx",
   "turnId": "trn_xxx",
-  "preset": "script_copilot",
+  "preset": "default",
+  "permissionMode": "request_approval",
   "provider": "cloud-proxy",
   "model": "public-model-id",
-  "prompt": { "text": "帮我按短剧节奏整理第 3 集的剪辑批注" },
+  "prompt": { "text": "帮我按规范检查并整理当前工作区资料" },
   "budget": { "maxSteps": 12, "maxToolCalls": 24, "maxWallClockMs": 120000 },
+  "workspaceTaskGuidance": {
+    "planPaths": ["/session/plan.md", "/session/progress.md"],
+    "offloadRoot": "/session/offload",
+    "resumeAfterCompaction": "Read /session/plan.md before continuing.",
+    "projectDraftRoot": "/workspace"
+  },
   "availableSkills": [
     {
-      "slug": "episode-auto-cut-drama",
+      "slug": "example-workflow-skill",
       "version": "1.0.0",
-      "description": "按短剧/漫剧节奏解读集内分镜与选段批注，编排集级智能剪辑。",
-      "whenToUse": "当用户在集页面整理剪辑批注或请求智能剪辑时使用。",
-      "resources": ["references/rhythm-rules.md", "references/annotation-grammar.md"]
+      "description": "面向特定工作流的只读参考技能摘要。",
+      "whenToUse": "当用户请求执行该工作流或查阅对应规范时使用。",
+      "resources": ["references/rules.md", "references/grammar.md"]
     }
   ],
   "delegatedAuth": {
     "mcpEndpoint": "http://api-server:8080/mcp",
-    "mcpToken": "<120s short-lived delegated JWT>",
-    "allowedDomains": ["episode", "storyboard"],
+    "mcpToken": "<short-lived delegated JWT>",
+    "allowedDomains": ["domain_a", "domain_b"],
     "llmProxyUrl": "http://api-server:8080/internal/agent/llm",
     "llmToken": "<delegated token>",
     "skillsBaseUrl": "http://api-server:8080/internal/agent",
-    "vfsBaseUrl": "http://api-server:8080/internal/agent/dsh"
+    "vfsBaseUrl": "http://api-server:8080/internal/agent/dsh",
+    "tokenRefreshUrl": "http://api-server:8080/internal/agent/dsh/sessions/ags_xxx/token/refresh",
+    "tokenExpiresAt": "2026-12-06T18:03:00Z"
   }
 }
 ```
@@ -56,8 +65,8 @@
 - `{ "type": "tool_call", "seq", "callId", "name", "args" }`
 - `{ "type": "tool_result", "seq", "callId", "isError" }`
 - `{ "type": "approval_required", "proposal": { ... } }`
-- `{ "type": "turn_ended", "sessionId", "seq", "reason", "lastDurableSeq", "proposals" }`
-- `{ "type": "turn_error", "sessionId", "code", "message" }`（如 `LEASE_LOST`、`WORKER_ERROR`）
+- `{ "type": "turn_ended", "sessionId", "seq", "reason", "lastDurableSeq", "proposals" }`（常见 `reason`：`completed`、`cancelled_remotely`、`wall_clock_timeout`、`worker_draining`）
+- `{ "type": "turn_error", "sessionId", "code", "message" }`（如 `LEASE_LOST`、`AUTH_REJECTED`、`WORKER_ERROR`）
 
 错误 HTTP 状态码：`400`（缺 `tenantId`）、`401`（密钥不匹配）、`403`（`TENANT_MISMATCH`）、`409`（`SESSION_BUSY`）、`413`（超过 `MAX_BODY_BYTES` 1 MiB）、`503`（`WORKER_DRAINING`）。
 
@@ -81,7 +90,7 @@
 ### 2.2 统一 LLM 代理（`LLM_PROXY_BASE_URL` 或 `delegatedAuth.llmProxyUrl`）
 
 - `POST /v1/chat/completions`（OpenAI 兼容 SSE 流式协议，携带 `Authorization: Bearer <llmToken>`）
-  - 必填回调绑定头：`X-Agent-Session-Id` 与 `X-Agent-Turn-Id`。
+  - 必填回调绑定头：`X-Agent-Session-Id` 与 `X-Agent-Turn-Id`（以及 `X-Tenant-Id`、`X-User-Id`）。
   - 控制面用 `tenantId/userId + sessionId/turnId` 对 ACTIVE Agent Turn lease 做数据库对账；
     mismatch、过期 lease 或缺失绑定头一律拒绝。共享 Worker Secret 只是传输层认证，不是授权依据。
 
@@ -98,6 +107,7 @@
 ### 2.4 业务工具执行（`delegatedAuth.mcpEndpoint`）
 
 - 标准 JSON-RPC 2.0 Streamable HTTP MCP：`tools/list` + `tools/call`，携带当前 Turn 的 `Authorization: Bearer <mcpToken>` 与 `X-Allowed-Domains`。
+- 若 `tools/call` 返回 `401` 且当前 Turn 配置了滚动续签，Worker 会触发一次单飞按需刷新并重试该次调用。
 
 ### 2.5 项目虚拟工作区（`VFS_BASE_URL` 或 `delegatedAuth.vfsBaseUrl`）
 
@@ -110,7 +120,24 @@
 - 写操作（`write/edit/mkdir/mv/delete/undo-apply/savepoint`）只接受
   `/workspace` 与 `/session`；跨挂载移动（例如 `/session/a.md` 到
   `/workspace/a.md`）由控制面 fail-closed 拒绝。
-- `permissionMode=READ_ONLY` 时 Worker 不注册任何写工具，只暴露
+- `permissionMode=READ_ONLY`（或 `read_only`）时 Worker 不注册任何写工具，只暴露
   `ls/stat/read/glob/grep/savepoint/undo-preview`。
+- `vfs_grep` 支持可选非负整数参数 `contextLines`（类 `grep -C`），一次返回匹配行及其前后上下文，避免对大文件额外往返 `vfs_read`。
+- 若 Turn 请求携带 `workspaceTaskGuidance`，Worker 会在用户消息前注入对应的只读工作区自引导提示（计划文件路径、卸载目录、压缩后恢复指引等）。
 - 写操作与 Undo 必须返回控制面 SSE `workspace.updated`；CAS 冲突返回
   `workspace.undo_conflict`，Worker 不得强制覆盖。
+
+### 2.6 委托令牌滚动续签（`delegatedAuth.tokenRefreshUrl`）
+
+当长任务耗时可能超过短时委托 JWT 的 TTL 时，控制面可在 `delegatedAuth` 中提供 `tokenRefreshUrl` 与 ISO-8601 格式的 `tokenExpiresAt`（同时要求 Turn 携带 `turnId`）：
+
+- **请求**：`POST <tokenRefreshUrl>`，附带请求头：
+  - `X-Internal-Worker-Secret`（若 Worker 配置了密钥）
+  - `X-Tenant-Id`、`X-Agent-Session-Id`、`X-Agent-Turn-Id`
+  - `Authorization: Bearer <当前未过期的委托 JWT>`
+- **成功响应**：`200 OK`，JSON 响应体 `{ "token": "<new-jwt>", "expiresAt": "<ISO-8601>" }`（响应体硬上限 1 MiB）。
+  - Worker 会同步更新当前 Turn 的 `mcpToken` 与 `llmToken`，并按 `expiresAt - tokenRefreshLeadMs`（默认提前 60s）预约下一次续签。
+  - 返回的 `expiresAt` 必须严格晚于 `now + minRefreshDelayMs + tokenRefreshLeadMs`，否则视为无效响应并按瞬时失败退避。
+- **失败语义**：
+  - `403` / `409` 视为**终态拒绝**（如租约失效、用户安全版本变更或超过 Turn 总墙钟上限）：Worker 立即停止续签、中止当前 Turn、驱逐内存句柄，并输出 `turn_error`（`code: "AUTH_REJECTED"`）。
+  - 网络错误、超时（默认 15s）或 `5xx` 视为**瞬时故障**：定时续签指数退避重试（上限 30s），且 LLM 代理与 MCP `tools/call` 收到 `401` 时仍可触发单飞按需刷新。

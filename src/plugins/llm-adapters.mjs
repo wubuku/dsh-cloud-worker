@@ -1,13 +1,13 @@
 /**
  * LLM Adapters for the Cloud Agent DSH Worker:
  *
- * 1. `cloud-demo` (alias: `scenemill-demo`) — ScriptedDemoLlmAdapter:
+ * 1. `cloud-demo` (legacy alias preserved for backward compatibility) — ScriptedDemoLlmAdapter:
  *    Zero-key deterministic streaming adapter for offline E2E & CI verification.
  *    Supports `[delay:<ms>]` for cancel/wall-clock/lease tests and
  *    `[skill:<slug>]` / `[skill-resource:<slug>:<path>]` for read-only skill tests.
  *    `[vfs-plan:<token>]` / `[vfs-read-plan]` exercise session-private VFS persistence.
  *
- * 2. `cloud-proxy` (alias: `scenemill-proxy`) — OpenAiCompatibleProxyLlmAdapter:
+ * 2. `cloud-proxy` (legacy alias preserved for backward compatibility) — OpenAiCompatibleProxyLlmAdapter:
  *    Streams OpenAI-compatible SSE from the control plane's internal LLM proxy
  *    so upstream provider API keys never live inside the Worker container.
  */

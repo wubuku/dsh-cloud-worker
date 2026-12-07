@@ -1,26 +1,21 @@
 # `cloud-demo` deterministic test hooks
 
 `cloud-demo` is an offline adapter used for protocol and acceptance tests. It
-never calls a provider. Production turns continue to use `cloud-proxy`.
+never calls an upstream LLM provider. Production turns continue to use
+`cloud-proxy`.
 
-## Auto-Cut MCP dispatch
+## Deterministic MCP dispatch
 
-The adapter recognizes this tag in the last user message:
+The adapter recognizes a bracketed directive in the last user message:
 
 ```text
-[autocut:<workspace|compile|start>:<episodeId>[:<skillSlug>]]
+[autocut:<workspace|compile|start>:<targetId>[:<skillSlug>]]
 ```
 
-It emits one normative MCP tool call:
-
-| action | MCP tool |
-|---|---|
-| `workspace` | `mcp__scenemill__scenemill_episode_auto_cut_workspace_get` |
-| `compile` | `mcp__scenemill__scenemill_episode_auto_cut_compile` |
-| `start` | `mcp__scenemill__scenemill_episode_auto_cut_start` |
-
-`compile` and `start` include a generated `idempotencyKey`; the default
-`skillSlug` is `episode-auto-cut-drama`. `start` requests `DIRECT_RENDER`.
+It emits one deterministic MCP tool call using the configured `MCP_TOOL_PREFIX`
+(formatted as `mcp__<prefix>__<toolName>`), allowing control-plane integration
+tests to verify MCP tool discovery, invocation, and idempotency keys without a
+live model.
 
 ## Read-only Skill dispatch
 
@@ -37,8 +32,8 @@ Both tools are authorized only from `availableSkills` in the current Turn.
 These hooks prove that a long-running plan survives a later Turn without
 crossing into project-public `/workspace` state.
 
-## v0.1.2 credential behavior
+## Credential behavior with static `LLM_PROXY_BASE_URL`
 
-When only `LLM_PROXY_BASE_URL` is configured, `cloud-proxy` now receives
+When only `LLM_PROXY_BASE_URL` is configured, `cloud-proxy` still receives
 turn-scoped `X-Tenant-Id` / `X-User-Id` credentials just like the per-turn
 `delegatedAuth.llmProxyUrl` path.

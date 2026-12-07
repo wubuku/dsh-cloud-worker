@@ -14,6 +14,10 @@
   - 业务工具按 Turn 动态从控制面 `/mcp` 发现与调用（附带当前 Turn 的短时委托 JWT）。
 - **原生云端只读 Skill 渐进式披露**：
   - Turn 载荷仅注入轻量 `availableSkills` 摘要，模型按需通过 `load_skill` / `read_skill_resource` 向控制面拉取 `SKILL.md` 与白名单参考资料；Worker 零 Volume 挂载、零路径穿越风险。
+- **可选虚拟工作区 VFS 桥接**：
+  - 配置 `VFS_BASE_URL` 或 Turn 级 `delegatedAuth.vfsBaseUrl` 后，自动暴露 `vfs_ls` / `vfs_stat` / `vfs_read` / `vfs_glob` / `vfs_grep`（支持 `contextLines` 类 `grep -C` 上下文检索）及读写模式下的写/回滚工具；`READ_ONLY` 模式自动隐藏写工具。
+- **长 Turn 委托令牌滚动续签**：
+  - 支持通过 `delegatedAuth.tokenRefreshUrl` + `tokenExpiresAt` 在长任务中提前续签短时委托 JWT，并在 LLM/MCP 遭遇 `401` 时触发单飞按需刷新；控制面返回 `403`/`409` 时 fail-closed 中止 Turn（`AUTH_REJECTED`）。
 
 ## 目录结构
 
@@ -28,7 +32,7 @@
 │   └── stage-runtime.mjs          # Docker 构建期闭包打包
 ├── src/
 │   ├── index.mjs                  # 启动入口 startCloudWorker()
-│   ├── plugins/                   # http-worker / session-http / llm-adapters / tool-bridge / skill-bridge / budget-guard
+│   ├── plugins/                   # http-worker / session-http / llm-adapters / tool-bridge / skill-bridge / workspace-vfs / budget-guard
 │   └── test/worker-smoke.test.mjs # 真实 DSH 内核全套集成测试
 └── vendor/deepseek-harness/       # 锁定具体 commit SHA 的上游 DSH git submodule
 ```
@@ -122,6 +126,6 @@ git commit -m "chore(deps): bump deepseek-harness to <short-sha>"
 
 详细控制面协议见 [docs/SPI-CONTRACT.md](./docs/SPI-CONTRACT.md)。
 
-离线 `cloud-demo` 的确定性测试入口（Skill 渐进披露、Auto-Cut MCP 调度与
+离线 `cloud-demo` 的确定性测试入口（Skill 渐进披露、确定性 MCP 调度、会话私有 VFS 与
 `LLM_PROXY_BASE_URL` 凭据行为）见
 [docs/cloud-demo-test-hooks.md](./docs/cloud-demo-test-hooks.md)。
