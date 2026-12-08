@@ -32,6 +32,13 @@ Both tools are authorized only from `availableSkills` in the current Turn.
 These hooks prove that a long-running plan survives a later Turn without
 crossing into project-public `/workspace` state.
 
+## Reasoning stream dispatch
+
+- `[reasoning]` → emits chunked `reasoning_delta` frames with default reasoning text before continuing to tool-call or text output
+- `[reasoning:<custom text>]` → emits chunked `reasoning_delta` frames with the specified custom reasoning text
+
+This hook allows control planes to verify end-to-end reasoning streaming and block ordering without a live provider.
+
 ## Credential behavior with static `LLM_PROXY_BASE_URL`
 
 When only `LLM_PROXY_BASE_URL` is configured, `cloud-proxy` still receives

@@ -68,9 +68,10 @@
 
 每行一个 JSON 对象：
 - `{ "type": "turn_started", "sessionId", "seq" }`
+- `{ "type": "reasoning_delta", "delta" }`（可选思考过程实时增量，旧控制面可按未知帧安全忽略）
 - `{ "type": "text_delta", "delta" }`
 - `{ "type": "tool_call", "seq", "callId", "name", "args" }`
-- `{ "type": "tool_result", "seq", "callId", "isError" }`
+- `{ "type": "tool_result", "seq", "callId", "name?", "isError", "durationMs?", "summary?" }`（`callId` 与前置 `tool_call.callId` 严格对应；`summary` 为仅提取纯文本块并截断至 ≤ 300 字符的摘要，不含二进制/图片字节）
 - `{ "type": "approval_required", "proposal": { ... } }`
 - `{ "type": "turn_ended", "sessionId", "seq", "reason", "lastDurableSeq", "proposals", "usage": { "inputTokens", "outputTokens", "totalTokens", "steps", "toolCalls" } }`（常见 `reason`：`completed`、`cancelled_remotely`、`wall_clock_timeout`、`worker_draining`）
 - `{ "type": "turn_error", "sessionId", "code", "message" }`（如 `LEASE_LOST`、`AUTH_REJECTED`、`WORKER_ERROR`）

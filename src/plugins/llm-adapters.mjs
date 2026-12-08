@@ -319,6 +319,23 @@ export class ScriptedDemoLlmAdapter extends LlmAdapter {
       }
     }
 
+    let nextBlockIndex = 0
+    if (!hasToolResult) {
+      const reasoningMatch = lastUserText.match(/\[reasoning(?::([^\]]+))?\]/)
+      if (reasoningMatch) {
+        const reasoningText = (reasoningMatch[1] || '分析当前上下文并规划执行步骤。').trim()
+        const rIdx = nextBlockIndex++
+        yield { type: 'block-start', index: rIdx, blockType: 'reasoning' }
+        const rChunks = reasoningText.match(/.{1,12}/g) ?? [reasoningText]
+        for (const part of rChunks) {
+          options.signal?.throwIfAborted()
+          await sleepAbortable(5, options.signal)
+          yield { type: 'reasoning-delta', index: rIdx, text: part }
+        }
+        yield { type: 'block-end', index: rIdx, block: { type: 'reasoning', text: reasoningText } }
+      }
+    }
+
     if (!hasToolResult && /\[force-tool\]/.test(lastUserText)) {
       const wantsVideo = /生成视频|提交视频|video/i.test(lastUserText)
       const toolName = wantsVideo
@@ -335,11 +352,12 @@ export class ScriptedDemoLlmAdapter extends LlmAdapter {
         : JSON.stringify({ projectId: 'proj-demo-001' })
 
       const callId = `call_${randomUUID().slice(0, 8)}`
-      yield { type: 'block-start', index: 0, blockType: 'tool-call' }
-      yield { type: 'tool-call-delta', index: 0, id: callId, name: toolName, argumentsDelta: toolArgs }
+      const tIdx = nextBlockIndex++
+      yield { type: 'block-start', index: tIdx, blockType: 'tool-call' }
+      yield { type: 'tool-call-delta', index: tIdx, id: callId, name: toolName, argumentsDelta: toolArgs }
       yield {
         type: 'block-end',
-        index: 0,
+        index: tIdx,
         block: { type: 'tool-call', id: callId, name: toolName, arguments: toolArgs },
       }
       yield { type: 'usage', usage: { inputTokens: 420, outputTokens: 64, totalTokens: 484 } }
@@ -351,14 +369,15 @@ export class ScriptedDemoLlmAdapter extends LlmAdapter {
       ? `已完成工具调用。返回结果：${extractToolText(lastMsg)}`
       : `收到你的指令：「${lastUserText}」。`
 
-    yield { type: 'block-start', index: 0, blockType: 'text' }
+    const textIdx = nextBlockIndex++
+    yield { type: 'block-start', index: textIdx, blockType: 'text' }
     const chunks = summary.match(/.{1,12}/g) ?? [summary]
     for (const part of chunks) {
       options.signal?.throwIfAborted()
       await sleepAbortable(5, options.signal)
-      yield { type: 'text-delta', index: 0, text: part }
+      yield { type: 'text-delta', index: textIdx, text: part }
     }
-    yield { type: 'block-end', index: 0, block: { type: 'text', text: summary } }
+    yield { type: 'block-end', index: textIdx, block: { type: 'text', text: summary } }
     yield { type: 'usage', usage: { inputTokens: 680, outputTokens: 120, totalTokens: 800 } }
     yield { type: 'finish', reason: { kind: 'stop' } }
   }
@@ -396,7 +415,7 @@ export class OpenAiCompatibleProxyLlmAdapter extends LlmAdapter {
       throw new LlmError('cloud-proxy requires llmProxyUrl in turn delegatedAuth or LLM_PROXY_BASE_URL', 'INVALID_CREDENTIAL')
     }
 
-    const openAiMessages = options.messages.map(toOpenAiMessage)
+    const openAiMessages = toOpenAiMessages(options.messages ?? [])
     const body = {
       model: options.model,
       messages: openAiMessages,
@@ -442,8 +461,12 @@ export class OpenAiCompatibleProxyLlmAdapter extends LlmAdapter {
       throw new LlmError(`LLM proxy returned HTTP ${res.status}: ${errBody.slice(0, 200)}`, 'PROVIDER_ERROR', { status: res.status })
     }
 
+    let fullReasoning = ''
+    let startedReasoning = false
+    let reasoningBlockIndex = -1
     let fullText = ''
     let startedText = false
+    let textBlockIndex = -1
     let nextBlockIndex = 0
     const toolCallsByIndex = new Map()
     let usage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 }
@@ -451,80 +474,118 @@ export class OpenAiCompatibleProxyLlmAdapter extends LlmAdapter {
     const decoder = new TextDecoder()
     let buffer = ''
 
-    while (true) {
-      options.signal?.throwIfAborted()
-      const { done, value } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      const lines = buffer.split('\n')
-      buffer = lines.pop() ?? ''
+    function* closeReasoning() {
+      if (!startedReasoning) return
+      yield { type: 'block-end', index: reasoningBlockIndex, block: { type: 'reasoning', text: fullReasoning } }
+      startedReasoning = false
+      fullReasoning = ''
+      reasoningBlockIndex = -1
+    }
 
-      for (const rawLine of lines) {
-        const line = rawLine.trim()
-        if (!line.startsWith('data:')) continue
-        const payload = line.slice(5).trim()
-        if (payload === '[DONE]') continue
-        const parsed = JSON.parse(payload)
-        if (parsed.usage && typeof parsed.usage === 'object') {
-          const u = parsed.usage
-          const inputTokens = Number(u.prompt_tokens ?? u.input_tokens ?? u.inputTokens ?? 0)
-          const outputTokens = Number(u.completion_tokens ?? u.output_tokens ?? u.outputTokens ?? 0)
-          const totalTokens = Number(u.total_tokens ?? u.totalTokens ?? (inputTokens + outputTokens))
-          usage = {
-            inputTokens: Number.isFinite(inputTokens) && inputTokens >= 0 ? inputTokens : 0,
-            outputTokens: Number.isFinite(outputTokens) && outputTokens >= 0 ? outputTokens : 0,
-            totalTokens: Number.isFinite(totalTokens) && totalTokens >= 0 ? totalTokens : 0,
-          }
+    function* closeText() {
+      if (!startedText) return
+      yield { type: 'block-end', index: textBlockIndex, block: { type: 'text', text: fullText } }
+      startedText = false
+      fullText = ''
+      textBlockIndex = -1
+    }
+
+    let streamCompleted = false
+    try {
+      while (true) {
+        options.signal?.throwIfAborted()
+        const { done, value } = await reader.read()
+        if (done) {
+          streamCompleted = true
+          break
         }
-        const delta = parsed.choices?.[0]?.delta
-        if (delta?.content) {
-          if (!startedText) {
-            startedText = true
-            yield { type: 'block-start', index: nextBlockIndex, blockType: 'text' }
-          }
-          fullText += delta.content
-          yield { type: 'text-delta', index: nextBlockIndex, text: delta.content }
-        }
-        if (Array.isArray(delta?.tool_calls)) {
-          if (startedText) {
-            yield { type: 'block-end', index: nextBlockIndex, block: { type: 'text', text: fullText } }
-            startedText = false
-            nextBlockIndex += 1
-          }
-          for (const tc of delta.tool_calls) {
-            const key = Number.isInteger(tc.index) ? tc.index : 0
-            let acc = toolCallsByIndex.get(key)
-            if (!acc) {
-              acc = {
-                blockIndex: nextBlockIndex++,
-                id: tc.id || `call_${randomUUID().slice(0, 8)}`,
-                name: tc.function?.name || '',
-                arguments: '',
-              }
-              toolCallsByIndex.set(key, acc)
-              yield { type: 'block-start', index: acc.blockIndex, blockType: 'tool-call' }
+        buffer += decoder.decode(value, { stream: true })
+        const lines = buffer.split('\n')
+        buffer = lines.pop() ?? ''
+
+        for (const rawLine of lines) {
+          const line = rawLine.trim()
+          if (!line.startsWith('data:')) continue
+          const payload = line.slice(5).trim()
+          if (payload === '[DONE]') continue
+          const parsed = JSON.parse(payload)
+          if (parsed.usage && typeof parsed.usage === 'object') {
+            const u = parsed.usage
+            const inputTokens = Number(u.prompt_tokens ?? u.input_tokens ?? u.inputTokens ?? 0)
+            const outputTokens = Number(u.completion_tokens ?? u.output_tokens ?? u.outputTokens ?? 0)
+            const totalTokens = Number(u.total_tokens ?? u.totalTokens ?? (inputTokens + outputTokens))
+            usage = {
+              inputTokens: Number.isFinite(inputTokens) && inputTokens >= 0 ? inputTokens : 0,
+              outputTokens: Number.isFinite(outputTokens) && outputTokens >= 0 ? outputTokens : 0,
+              totalTokens: Number.isFinite(totalTokens) && totalTokens >= 0 ? totalTokens : 0,
             }
-            if (tc.id) acc.id = tc.id
-            if (tc.function?.name) acc.name = tc.function.name
-            const argsDelta = typeof tc.function?.arguments === 'string' ? tc.function.arguments : ''
-            if (argsDelta) {
-              acc.arguments += argsDelta
-              yield {
-                type: 'tool-call-delta',
-                index: acc.blockIndex,
-                id: acc.id,
-                name: acc.name,
-                argumentsDelta: argsDelta,
+          }
+          const delta = parsed.choices?.[0]?.delta
+          const reasoningDelta = typeof delta?.reasoning_content === 'string'
+            ? delta.reasoning_content
+            : (typeof delta?.reasoning === 'string' ? delta.reasoning : '')
+          if (reasoningDelta) {
+            yield* closeText()
+            if (!startedReasoning) {
+              startedReasoning = true
+              reasoningBlockIndex = nextBlockIndex++
+              yield { type: 'block-start', index: reasoningBlockIndex, blockType: 'reasoning' }
+            }
+            fullReasoning += reasoningDelta
+            yield { type: 'reasoning-delta', index: reasoningBlockIndex, text: reasoningDelta }
+          }
+          if (delta?.content) {
+            yield* closeReasoning()
+            if (!startedText) {
+              startedText = true
+              textBlockIndex = nextBlockIndex++
+              yield { type: 'block-start', index: textBlockIndex, blockType: 'text' }
+            }
+            fullText += delta.content
+            yield { type: 'text-delta', index: textBlockIndex, text: delta.content }
+          }
+          if (Array.isArray(delta?.tool_calls) && delta.tool_calls.length > 0) {
+            yield* closeReasoning()
+            yield* closeText()
+            for (const tc of delta.tool_calls) {
+              const key = Number.isInteger(tc.index) ? tc.index : 0
+              let acc = toolCallsByIndex.get(key)
+              if (!acc) {
+                acc = {
+                  blockIndex: nextBlockIndex++,
+                  id: tc.id || `call_${randomUUID().slice(0, 8)}`,
+                  name: tc.function?.name || '',
+                  arguments: '',
+                }
+                toolCallsByIndex.set(key, acc)
+                yield { type: 'block-start', index: acc.blockIndex, blockType: 'tool-call' }
+              }
+              if (tc.id) acc.id = tc.id
+              if (tc.function?.name) acc.name = tc.function.name
+              const argsDelta = typeof tc.function?.arguments === 'string' ? tc.function.arguments : ''
+              if (argsDelta) {
+                acc.arguments += argsDelta
+                yield {
+                  type: 'tool-call-delta',
+                  index: acc.blockIndex,
+                  id: acc.id,
+                  name: acc.name,
+                  argumentsDelta: argsDelta,
+                }
               }
             }
           }
         }
       }
+    } finally {
+      if (!streamCompleted) {
+        await reader.cancel(options.signal?.reason).catch(() => {})
+      }
+      reader.releaseLock()
     }
 
-    if (startedText) {
-      yield { type: 'block-end', index: nextBlockIndex, block: { type: 'text', text: fullText } }
-    }
+    yield* closeReasoning()
+    yield* closeText()
     for (const acc of toolCallsByIndex.values()) {
       yield {
         type: 'block-end',
@@ -551,12 +612,128 @@ function extractToolText(msg) {
   return blocks.filter((b) => b.type === 'text').map((b) => b.text).join('\n').slice(0, 400)
 }
 
-function toOpenAiMessage(msg) {
-  const text = (Array.isArray(msg.content) ? msg.content : [])
-    .filter((b) => b.type === 'text')
-    .map((b) => b.text)
-    .join('\n')
-  return { role: msg.role === 'developer' ? 'system' : msg.role, content: text }
+function extractMessageText(msg) {
+  const blocks = Array.isArray(msg?.content) ? msg.content : []
+  return blocks.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n')
+}
+
+/**
+ * Convert DSH conversation messages to OpenAI Chat Completions format while
+ * preserving structured `assistant.tool_calls` and paired `tool.tool_call_id`.
+ *
+ * Defensive pairing guarantee:
+ * - Orphan `tool` messages (no matching pending `assistant.tool_calls` id) are
+ *   downgraded to `user` text messages so upstream OpenAI-compatible gateways
+ *   never reject the turn with HTTP 400.
+ * - Unclosed `assistant.tool_calls` (missing one or more paired `tool` results
+ *   before the next non-tool message or end of array) are downgraded to plain
+ *   text along with any partially-matched `tool` entries.
+ * - `reasoning` blocks are never injected into `assistant.content`.
+ */
+export function toOpenAiMessages(messages) {
+  const out = []
+  let activeGroup = null
+
+  const flushUnclosedGroup = () => {
+    if (!activeGroup) return
+    if (activeGroup.pendingIds.size > 0) {
+      const assistantMsg = out[activeGroup.assistantIdx]
+      const callNames = [...activeGroup.nameById.values()].filter(Boolean).join(', ')
+      const fallbackText = assistantMsg.content || (callNames ? `[tool_calls: ${callNames}]` : '')
+      out[activeGroup.assistantIdx] = { role: 'assistant', content: fallbackText }
+      for (const idx of activeGroup.toolIndices) {
+        const tm = out[idx]
+        out[idx] = {
+          role: 'user',
+          content: `[tool_result${tm.name ? ` ${tm.name}` : ''}] ${tm.content ?? ''}`,
+        }
+      }
+    }
+    activeGroup = null
+  }
+
+  for (const msg of messages ?? []) {
+    if (!msg) continue
+    const role = msg.role
+    if (role !== 'tool') {
+      flushUnclosedGroup()
+    }
+
+    if (role === 'system' || role === 'developer') {
+      out.push({ role: 'system', content: extractMessageText(msg) })
+      continue
+    }
+
+    if (role === 'user') {
+      out.push({ role: 'user', content: extractMessageText(msg) })
+      continue
+    }
+
+    if (role === 'assistant') {
+      const blocks = Array.isArray(msg.content) ? msg.content : []
+      const text = extractMessageText(msg)
+      const toolCalls = []
+      const pendingIds = new Set()
+      const nameById = new Map()
+      for (const b of blocks) {
+        if (b?.type !== 'tool-call') continue
+        const id = String(b.id ?? '').trim()
+        const fnName = String(b.name ?? '').trim()
+        if (!id || !fnName) continue
+        const args = typeof b.arguments === 'string' ? b.arguments : JSON.stringify(b.arguments ?? {})
+        toolCalls.push({
+          id,
+          type: 'function',
+          function: { name: fnName, arguments: args },
+        })
+        pendingIds.add(id)
+        nameById.set(id, fnName)
+      }
+      if (toolCalls.length > 0) {
+        const assistantIdx = out.length
+        out.push({
+          role: 'assistant',
+          content: text.length > 0 ? text : null,
+          tool_calls: toolCalls,
+        })
+        activeGroup = { assistantIdx, pendingIds, nameById, toolIndices: [] }
+      } else {
+        out.push({ role: 'assistant', content: text })
+      }
+      continue
+    }
+
+    if (role === 'tool') {
+      const callId = String(msg.toolCallId ?? msg.source?.callId ?? msg.callId ?? '').trim()
+      const text = extractMessageText(msg)
+      if (activeGroup && callId && activeGroup.pendingIds.has(callId)) {
+        const toolName = activeGroup.nameById.get(callId) || (typeof msg.name === 'string' ? msg.name.trim() : '')
+        activeGroup.pendingIds.delete(callId)
+        activeGroup.toolIndices.push(out.length)
+        out.push({
+          role: 'tool',
+          tool_call_id: callId,
+          ...(toolName ? { name: toolName } : {}),
+          content: text,
+        })
+        if (activeGroup.pendingIds.size === 0) {
+          activeGroup = null
+        }
+      } else {
+        const toolName = typeof msg.name === 'string' ? msg.name.trim() : ''
+        out.push({
+          role: 'user',
+          content: `[tool_result${toolName ? ` ${toolName}` : ''}] ${text}`,
+        })
+      }
+      continue
+    }
+
+    out.push({ role: String(role || 'user'), content: extractMessageText(msg) })
+  }
+
+  flushUnclosedGroup()
+  return out
 }
 
 export const name = 'dsh-cloud-llm-adapters'

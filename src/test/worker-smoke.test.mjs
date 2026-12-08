@@ -889,3 +889,137 @@ test('cloud-demo honors the configured public MCP tool prefix', () => {
     'mcp__studio__scenemill_episode_auto_cut_compile',
   )
 })
+
+test('NDJSON streams reasoning_delta, exact tool_result callId/name/durationMs/summary, and structured multi-step tool history', async () => {
+  const gateway = createInMemoryControlPlaneGateway()
+  const auth = 'local-test-auth'
+  const proxyBodiesSeen = []
+  let proxyStep = 0
+
+  const customFetch = async (url, init = {}) => {
+    const u = new URL(url)
+    if (u.pathname === '/internal/agent/llm/v1/chat/completions') {
+      const parsedBody = JSON.parse(init.body)
+      proxyBodiesSeen.push(parsedBody)
+      proxyStep += 1
+      if (proxyStep === 1) {
+        const sse1 = [
+          `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: '先读取会话计划' } }] })}\n\n`,
+          `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: '再汇总输出。' } }] })}\n\n`,
+          `data: ${JSON.stringify({
+            choices: [{
+              delta: {
+                tool_calls: [{
+                  index: 0,
+                  id: 'call_proxy_vfs_1',
+                  type: 'function',
+                  function: { name: 'vfs_write', arguments: JSON.stringify({ path: '/session/notes.md', content: 'hello world', createParents: true }) },
+                }],
+              },
+            }],
+          })}\n\n`,
+          'data: [DONE]\n\n',
+        ].join('')
+        return new Response(sse1, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+      }
+      const sse2 = [
+        `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: '工具已成功返回。' } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: { content: '已写入笔记并完成核对。' } }] })}\n\n`,
+        `data: ${JSON.stringify({ usage: { prompt_tokens: 50, completion_tokens: 30, total_tokens: 80 }, choices: [] })}\n\n`,
+        'data: [DONE]\n\n',
+      ].join('')
+      return new Response(sse2, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+    }
+    return gateway.mockFetch(url, init)
+  }
+
+  const { ctx, worker, address } = await startCloudWorker({
+    port: 0,
+    host: 'localhost',
+    internalSecret: auth,
+    idleEvictMs: 500,
+    persistenceBaseUrl: 'http://mock-cp.local/internal/v1/persistence',
+    llmProxyBaseUrl: 'http://mock-cp.local/internal/agent/llm',
+    vfsBaseUrl: 'http://mock-cp.local/internal/agent/dsh',
+    fetchImpl: customFetch,
+  })
+
+  const baseUrl = `http://localhost:${address.port}`
+  try {
+    // 1. cloud-proxy multi-step reasoning + tool_call + tool_result + structured history roundtrip
+    const proxyRes = await fetch(`${baseUrl}/internal/v1/turns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Internal-Worker-Secret': auth },
+      body: JSON.stringify({
+        tenantId: 'tenant-1',
+        userId: 'user-1',
+        projectId: 'proj-1',
+        sessionId: 'sess-proto-1',
+        turnId: 'trn-proto-1',
+        provider: 'cloud-proxy',
+        model: 'reasoning-v1',
+        permissionMode: 'auto',
+        prompt: { text: '请先写笔记再总结' },
+        delegatedAuth: { llmToken: 'tok-1' },
+      }),
+    })
+    assert.equal(proxyRes.status, 200)
+    const frames = await readNdjson(proxyRes)
+
+    const reasoningCombined = frames.filter((f) => f.type === 'reasoning_delta').map((f) => f.delta).join('')
+    assert.ok(reasoningCombined.includes('先读取会话计划再汇总输出。'), JSON.stringify(frames))
+    assert.ok(reasoningCombined.includes('工具已成功返回。'))
+
+    const toolCall = frames.find((f) => f.type === 'tool_call')
+    const toolResult = frames.find((f) => f.type === 'tool_result')
+    assert.ok(toolCall && toolResult, JSON.stringify(frames))
+    assert.equal(toolResult.callId, toolCall.callId)
+    assert.equal(toolResult.callId, 'call_proxy_vfs_1')
+    assert.equal(toolResult.name, 'vfs_write')
+    assert.equal(toolResult.isError, false)
+    assert.equal(typeof toolResult.durationMs, 'number')
+    assert.ok(toolResult.durationMs >= 0)
+    assert.equal(typeof toolResult.summary, 'string')
+    assert.ok(toolResult.summary.length > 0 && toolResult.summary.length <= 300)
+
+    const finalText = frames.filter((f) => f.type === 'text_delta').map((f) => f.delta).join('')
+    assert.equal(finalText, '已写入笔记并完成核对。')
+
+    // Verify step 2 outbound LLM request preserved structured assistant.tool_calls + tool.tool_call_id
+    assert.equal(proxyBodiesSeen.length, 2)
+    const step2Msgs = proxyBodiesSeen[1].messages
+    const assistantWithTools = step2Msgs.find((m) => m.role === 'assistant' && Array.isArray(m.tool_calls))
+    const pairedToolMsg = step2Msgs.find((m) => m.role === 'tool' && m.tool_call_id === 'call_proxy_vfs_1')
+    assert.ok(assistantWithTools, JSON.stringify(step2Msgs))
+    assert.equal(assistantWithTools.tool_calls[0].id, 'call_proxy_vfs_1')
+    assert.equal(assistantWithTools.tool_calls[0].function.name, 'vfs_write')
+    assert.ok(pairedToolMsg, JSON.stringify(step2Msgs))
+    assert.equal(pairedToolMsg.name, 'vfs_write')
+
+    // 2. cloud-demo [reasoning:...] offline deterministic hook
+    const demoRes = await fetch(`${baseUrl}/internal/v1/turns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Internal-Worker-Secret': auth },
+      body: JSON.stringify({
+        tenantId: 'tenant-1',
+        userId: 'user-1',
+        sessionId: 'sess-demo-reason-1',
+        provider: 'cloud-demo',
+        model: 'cloud-scripted-v1',
+        prompt: { text: '[reasoning:离线验证思考输出] 你好' },
+      }),
+    })
+    assert.equal(demoRes.status, 200)
+    const demoFrames = await readNdjson(demoRes)
+    const firstReasoningIdx = demoFrames.findIndex((f) => f.type === 'reasoning_delta')
+    const firstTextIdx = demoFrames.findIndex((f) => f.type === 'text_delta')
+    assert.ok(firstReasoningIdx >= 0 && firstTextIdx > firstReasoningIdx, JSON.stringify(demoFrames))
+    assert.equal(
+      demoFrames.filter((f) => f.type === 'reasoning_delta').map((f) => f.delta).join(''),
+      '离线验证思考输出',
+    )
+  } finally {
+    await worker.drainAndClose()
+    await ctx.fiber.dispose()
+  }
+})

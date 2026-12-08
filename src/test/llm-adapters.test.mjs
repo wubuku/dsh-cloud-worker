@@ -1,8 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { ensureRuntimeLinks } from '../../scripts/link-runtime.mjs'
-import { ScriptedDemoLlmAdapter } from '../plugins/llm-adapters.mjs'
-import { OpenAiCompatibleProxyLlmAdapter } from '../plugins/llm-adapters.mjs'
+import {
+  OpenAiCompatibleProxyLlmAdapter,
+  ScriptedDemoLlmAdapter,
+  toOpenAiMessages,
+} from '../plugins/llm-adapters.mjs'
+import { summarizeToolResultContent } from '../plugins/http-worker.mjs'
 
 ensureRuntimeLinks()
 
@@ -134,4 +138,213 @@ test('proxy adapter forwards session and turn callback binding headers', async (
     // Drain the stream; assertions run inside fetch.
   }
   assert.equal(credentials.get('seen'), true)
+})
+
+test('proxy adapter parses reasoning_content, reasoning alias, and reasoning-to-tool-calls transitions', async () => {
+  const credentials = new Map()
+  credentials.set('ags_reason', {
+    llmProxyUrl: 'https://proxy.invalid',
+    tenantId: 'tenant-a',
+    userId: 'user-a',
+    sessionId: 'ags_reason',
+    turnId: 'trn_reason',
+  })
+
+  // Case 1: reasoning_content -> content
+  const sseText = [
+    `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: '第一步：' } }] })}\n\n`,
+    `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: '核对条件。' } }] })}\n\n`,
+    `data: ${JSON.stringify({ choices: [{ delta: { content: '最终结论：' } }] })}\n\n`,
+    `data: ${JSON.stringify({ choices: [{ delta: { content: '通过。' } }] })}\n\n`,
+    `data: ${JSON.stringify({ usage: { prompt_tokens: 10, completion_tokens: 20, total_tokens: 30 }, choices: [] })}\n\n`,
+    'data: [DONE]\n\n',
+  ].join('')
+
+  const adapter1 = new OpenAiCompatibleProxyLlmAdapter({
+    proxyBaseUrl: 'https://proxy.invalid',
+    fetchImpl: async () => new Response(sseText, {
+      status: 200,
+      headers: { 'Content-Type': 'text/event-stream' },
+    }),
+    turnCredentials: credentials,
+  })
+  const chunks1 = []
+  for await (const c of adapter1.stream({
+    sessionId: 'ags_reason',
+    model: 'reasoning-model',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'test' }] }],
+  })) {
+    chunks1.push(c)
+  }
+  const reasoningStart = chunks1.find((c) => c.type === 'block-start' && c.blockType === 'reasoning')
+  const reasoningDeltas = chunks1.filter((c) => c.type === 'reasoning-delta').map((c) => c.text).join('')
+  const reasoningEnd = chunks1.find((c) => c.type === 'block-end' && c.block?.type === 'reasoning')
+  const textStart = chunks1.find((c) => c.type === 'block-start' && c.blockType === 'text')
+  const textDeltas = chunks1.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+  assert.ok(reasoningStart)
+  assert.equal(reasoningDeltas, '第一步：核对条件。')
+  assert.equal(reasoningEnd?.block?.text, '第一步：核对条件。')
+  assert.ok(textStart && textStart.index > reasoningStart.index)
+  assert.equal(textDeltas, '最终结论：通过。')
+  assert.ok(chunks1.indexOf(reasoningEnd) < chunks1.indexOf(textStart))
+
+  // Case 2: reasoning alias -> tool_calls
+  const sseTool = [
+    `data: ${JSON.stringify({ choices: [{ delta: { reasoning: '需要先查工具' } }] })}\n\n`,
+    `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_r1', type: 'function', function: { name: 'lookup', arguments: '{"q":"a"}' } }] } }] })}\n\n`,
+    'data: [DONE]\n\n',
+  ].join('')
+  const adapter2 = new OpenAiCompatibleProxyLlmAdapter({
+    proxyBaseUrl: 'https://proxy.invalid',
+    fetchImpl: async () => new Response(sseTool, {
+      status: 200,
+      headers: { 'Content-Type': 'text/event-stream' },
+    }),
+    turnCredentials: credentials,
+  })
+  const chunks2 = []
+  for await (const c of adapter2.stream({
+    sessionId: 'ags_reason',
+    model: 'reasoning-model',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'test' }] }],
+  })) {
+    chunks2.push(c)
+  }
+  const rEnd2 = chunks2.find((c) => c.type === 'block-end' && c.block?.type === 'reasoning')
+  const tcStart2 = chunks2.find((c) => c.type === 'block-start' && c.blockType === 'tool-call')
+  const tcEnd2 = chunks2.find((c) => c.type === 'block-end' && c.block?.type === 'tool-call')
+  assert.equal(rEnd2?.block?.text, '需要先查工具')
+  assert.ok(tcStart2 && tcStart2.index > rEnd2.index)
+  assert.ok(chunks2.indexOf(rEnd2) < chunks2.indexOf(tcStart2))
+  assert.equal(tcEnd2?.block?.id, 'call_r1')
+  assert.equal(tcEnd2?.block?.name, 'lookup')
+  assert.equal(chunks2.at(-1)?.reason?.kind, 'tool-calls')
+})
+
+test('toOpenAiMessages preserves structured tool history and safely downgrades orphans or unclosed calls', () => {
+  const structured = toOpenAiMessages([
+    { role: 'system', content: [{ type: 'text', text: 'sys' }] },
+    { role: 'user', content: [{ type: 'text', text: 'find it' }] },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'reasoning', text: 'hidden internal thought' },
+        { type: 'text', text: 'calling tool' },
+        { type: 'tool-call', id: 'call_1', name: 'vfs_read', arguments: '{"path":"/a.md"}' },
+      ],
+    },
+    {
+      role: 'tool',
+      toolCallId: 'call_1',
+      source: { kind: 'tool', callId: 'call_1' },
+      content: [{ type: 'text', text: 'file body' }],
+    },
+  ])
+  assert.equal(structured.length, 4)
+  assert.equal(structured[2].role, 'assistant')
+  assert.equal(structured[2].content, 'calling tool')
+  assert.equal(structured[2].tool_calls.length, 1)
+  assert.deepEqual(structured[2].tool_calls[0], {
+    id: 'call_1',
+    type: 'function',
+    function: { name: 'vfs_read', arguments: '{"path":"/a.md"}' },
+  })
+  assert.deepEqual(structured[3], {
+    role: 'tool',
+    tool_call_id: 'call_1',
+    name: 'vfs_read',
+    content: 'file body',
+  })
+
+  // Orphan tool message and unclosed assistant.tool_calls must both downgrade safely
+  const degraded = toOpenAiMessages([
+    { role: 'tool', toolCallId: 'call_orphan', content: [{ type: 'text', text: 'orphan result' }] },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'tool-call', id: 'call_open_1', name: 't1', arguments: '{}' },
+        { type: 'tool-call', id: 'call_open_2', name: 't2', arguments: '{}' },
+      ],
+    },
+    { role: 'tool', toolCallId: 'call_open_1', content: [{ type: 'text', text: 'partial result' }] },
+    { role: 'user', content: [{ type: 'text', text: 'next question' }] },
+  ])
+  assert.equal(degraded.some((m) => m.role === 'tool'), false)
+  assert.equal(degraded.some((m) => Array.isArray(m.tool_calls)), false)
+  assert.equal(degraded[0].role, 'user')
+  assert.match(degraded[0].content, /orphan result/)
+  assert.equal(degraded[1].role, 'assistant')
+  assert.equal(degraded[2].role, 'user')
+  assert.match(degraded[2].content, /partial result/)
+})
+
+test('proxy adapter aborts promptly when signal cancels a stalled SSE stream', async () => {
+  const credentials = new Map()
+  credentials.set('ags_abort', {
+    llmProxyUrl: 'https://proxy.invalid',
+    tenantId: 'tenant-a',
+    userId: 'user-a',
+    sessionId: 'ags_abort',
+    turnId: 'trn_abort',
+  })
+  const controller = new AbortController()
+  const encoder = new TextEncoder()
+  let streamCancelled = false
+  const stalledBody = new ReadableStream({
+    start(ctrl) {
+      ctrl.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: 'first' } }] })}\n\n`))
+    },
+    cancel() {
+      streamCancelled = true
+    },
+  })
+
+  const adapter = new OpenAiCompatibleProxyLlmAdapter({
+    proxyBaseUrl: 'https://proxy.invalid',
+    fetchImpl: async (_url, init) => {
+      init.signal?.addEventListener('abort', () => {
+        stalledBody.cancel().catch(() => {})
+      }, { once: true })
+      return new Response(stalledBody, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      })
+    },
+    turnCredentials: credentials,
+  })
+
+  const seen = []
+  await assert.rejects(async () => {
+    for await (const chunk of adapter.stream({
+      sessionId: 'ags_abort',
+      model: 'm',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      signal: controller.signal,
+    })) {
+      seen.push(chunk)
+      if (chunk.type === 'text-delta') {
+        controller.abort(new DOMException('Cancelled by test', 'AbortError'))
+      }
+    }
+  }, /Abort|Cancelled/)
+  assert.ok(seen.some((c) => c.type === 'text-delta' && c.text === 'first'))
+  assert.equal(streamCancelled, true)
+})
+
+test('summarizeToolResultContent extracts text, truncates at bound, and falls back to error metadata', () => {
+  assert.equal(
+    summarizeToolResultContent([
+      { type: 'image', data: 'base64-secret' },
+      { type: 'text', text: 'line1\n   line2\tline3' },
+    ]),
+    'line1 line2 line3',
+  )
+  const longText = 'a'.repeat(350)
+  const truncated = summarizeToolResultContent([{ type: 'text', text: longText }], undefined, 300)
+  assert.equal(truncated.length, 300)
+  assert.ok(truncated.endsWith('…'))
+  assert.equal(
+    summarizeToolResultContent([], { code: 'ERR_DENIED', reason: 'path not allowed' }),
+    'path not allowed',
+  )
 })

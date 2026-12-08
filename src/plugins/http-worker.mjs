@@ -467,10 +467,13 @@ export class CloudHttpWorker {
           steps: 0,
           toolCalls: 0,
         }
+        const activeToolCalls = new Map()
         const offStream = this.ctx.on('agent/assistant-stream', ({ agent: src, frame }) => {
           if (src.id !== sessionId) return
           if (frame.type === 'chunk' && frame.chunk.type === 'text-delta') {
             writeFrame({ type: 'text_delta', delta: frame.chunk.text })
+          } else if (frame.type === 'chunk' && frame.chunk.type === 'reasoning-delta') {
+            writeFrame({ type: 'reasoning_delta', delta: frame.chunk.text })
           }
         })
         const offSessionEvent = this.ctx.on('session/event', (session, event) => {
@@ -493,13 +496,28 @@ export class CloudHttpWorker {
             }
           } else if (event.type === 'tool/call') {
             usage.toolCalls += 1
+            const callId = event.data.callId != null ? String(event.data.callId) : ''
+            if (callId) {
+              activeToolCalls.set(callId, { name: event.data.name, startedAtMs: Date.now() })
+            }
             writeFrame({ type: 'tool_call', seq: event.seq, callId: event.data.callId, name: event.data.name, args: event.data.arguments })
           } else if (event.type === 'tool/result') {
+            const rawCallId = event.data.message?.toolCallId
+              ?? event.data.message?.source?.callId
+              ?? event.data.message?.callId
+            const callId = rawCallId != null ? String(rawCallId) : ''
+            const meta = callId ? activeToolCalls.get(callId) : undefined
+            if (callId) activeToolCalls.delete(callId)
+            const durationMs = meta ? Math.max(0, Date.now() - meta.startedAtMs) : undefined
+            const summary = summarizeToolResultContent(event.data.message?.content, event.data.error, 300)
             writeFrame({
               type: 'tool_result',
               seq: event.seq,
-              callId: event.data.message?.callId,
+              callId,
+              ...(meta?.name ? { name: meta.name } : {}),
               isError: event.data.message?.isError === true,
+              ...(durationMs !== undefined ? { durationMs } : {}),
+              ...(summary ? { summary } : {}),
             })
           } else if (event.type === 'turn/end') {
             turnEndReason = event.data?.reason?.kind ?? 'completed'
@@ -908,6 +926,24 @@ export class CloudHttpWorker {
     await entry.handle.dispose()
     this.persistence?.clearTurnScope?.(sessionId)
   }
+}
+
+export function summarizeToolResultContent(content, error, maxChars = 300) {
+  const blocks = Array.isArray(content) ? content : []
+  let text = blocks
+    .filter((b) => b?.type === 'text' && typeof b.text === 'string')
+    .map((b) => b.text)
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!text && error && typeof error === 'object') {
+    text = String(error.reason || error.code || '').replace(/\s+/g, ' ').trim()
+  }
+  if (!text) return ''
+  if (text.length > maxChars) {
+    return `${text.slice(0, Math.max(1, maxChars - 1))}…`
+  }
+  return text
 }
 
 function readJsonBody(req, maxBytes = DEFAULT_MAX_BODY_BYTES) {
