@@ -1,6 +1,6 @@
 # dsh-cloud-worker 面向 Generative UI 的前置协议与桥接增强规划
 
-> **状态**：可实施前置规划（业务中立，100% 向后兼容既有控制面，已达 `PLANNING.md` 连续 3/3 检查冻结基线）  
+> **状态**：已完成并合入 `main`（commit `9df2f8d`，已推送 `origin/main`；46/46 `npm test` + `npm run verify:docker` 4/4 阶段全绿，SceneMill 控制面与 ESA 100% 零回归）  
 > **日期**：2026-12-09  
 > **目标仓库**：`dsh-cloud-worker`  
 > **相关契约文档**：[SPI-CONTRACT.md](../SPI-CONTRACT.md)、[LOCAL-DEVELOPMENT.md](../LOCAL-DEVELOPMENT.md)、[cloud-demo-test-hooks.md](../cloud-demo-test-hooks.md)、[streaming-and-tool-protocol-enhancement-plan.md](./streaming-and-tool-protocol-enhancement-plan.md)
@@ -249,3 +249,19 @@ npm run verify:docker
 | :--- | :--- | :--- | :--- |
 | 内置非 MCP 工具（如 `vfs_edit` / `vfs_write`）的 `presentationMeta` | 当前仅 MCP 工具桥接接入 `presentationMeta`，VFS 工具仍输出纯文本结果 | 暂不改造 `workspace-vfs.mjs`，由控制面或后续批次按需为 VFS 补齐 diff 呈现载荷 | 当 SceneMill Phase 1 需要展示内联 VFS Diff 富卡片且不愿在前端二次拉取文件版本时再扩展 |
 | 单次 `presentation` 上限可配置化（环境变量覆盖 `16 KiB`） | 固定 `16 KiB` 已足以承载 20+ 项缩略图列表或中等表格，防止 SSE 膨胀 | 默认硬编码常量 `16_384` 字节，不新增额外运维环境变量 | 当某类只读分析图表（L4）实测频繁触发 `presentationTruncated: true` 时再评估开放上限或改为引用链接 |
+
+---
+
+## 9. 实施与验证记录（2026-12-09）
+
+- **合并提交**：`9df2f8d`（fast-forward 合入 `main` 并推送 `origin/main`，父提交 `4bd0e9a`；隔离 worktree 与分支 `feat/generative-ui-prerequisites` 已清理）。
+- **改动文件（8 个，+957 / -12）**：
+  - 核心实现：`src/plugins/tool-bridge.mjs`、`src/plugins/http-worker.mjs`、`src/plugins/llm-adapters.mjs`
+  - 测试覆盖：`src/test/tool-bridge.test.mjs`（新建，14 条单测）、`src/test/llm-adapters.test.mjs`、`src/test/worker-smoke.test.mjs`（新增 5 条真实 DSH 内核集成用例）
+  - 契约文档：`docs/SPI-CONTRACT.md`、`docs/cloud-demo-test-hooks.md`
+- **验证门禁**：
+  - `npm test`（`main` 合入后复跑）：**46/46 PASS（0 fail）**，覆盖呈现载荷净化/超限截断/inline base64 拦截、`isError` fail-closed、并行只读工具零串单、通用 `_meta.dshControl.concludeTurn` 提案暂停握手（LLM 仅调 1 次）、`uiState` 注入与 `400 INVALID_UI_STATE` 拒绝、`[mcp:...]` 离线钩子及旧契约回归。
+  - `npm run verify:docker`（`bash scripts/release.sh dev`）：**4/4 阶段 PASS**（`dsh-cloud-worker:dev` 镜像 172 MB，`--read-only` + `--memory 512m` 容器健康检查 `UP` 与 Prometheus 指标验收通过）。
+- **下游零回归确认**：
+  - SceneMill（`seedance-research`）：`AgentSessionService` NDJSON `switch (type)` 含 `default -> {}` 安全忽略 `ui_command` 且按字段按需读取 `tool_result`；`AgentDshWorkerBridgeController` 持久化 SPI 接受原生 `JsonNode` JSONB 无损落盘 `data.meta`；不传 `uiState` 时 Worker 100% no-op。星幕 Agent 控制面单元测试复跑全绿：**33/33 PASS（0 failures, 0 errors, 0 skipped）**（`AgentDshWorkerTokenRefreshTest` 12 + `AgentStreamingAndPersistenceUnitTest` 4 + `AgentCloudSkillBridgeTest` 2 + `AgentControlPlaneUnitTest` 15）。
+  - ESA（`enterprise-superagent`）：`DshCloudWorkerClient.parseNdjsonStream` 含 `default -> {}`，`AgentDshPersistenceController` 无变动，100% 向后兼容。
