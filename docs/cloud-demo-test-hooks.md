@@ -6,16 +6,18 @@ never calls an upstream LLM provider. Production turns continue to use
 
 ## Deterministic MCP dispatch
 
-The adapter recognizes a bracketed directive in the last user message:
+The adapter recognizes bracketed directives in the last user message:
 
 ```text
+[mcp:<rawToolName>[:<jsonArgs>]]
 [autocut:<workspace|compile|start>:<targetId>[:<skillSlug>]]
 ```
 
 It emits one deterministic MCP tool call using the configured `MCP_TOOL_PREFIX`
-(formatted as `mcp__<prefix>__<toolName>`), allowing control-plane integration
-tests to verify MCP tool discovery, invocation, and idempotency keys without a
-live model.
+(formatted as `mcp__<prefix>__<rawToolName>`), allowing control-plane integration
+tests to verify MCP tool discovery, invocation, Generative UI sideband payloads
+(`presentation`, `ui_command`, `approval_required`), and idempotency keys without
+a live model. `[mcp:...]` can be combined with `[reasoning:...]` in the same prompt.
 
 ## Read-only Skill dispatch
 

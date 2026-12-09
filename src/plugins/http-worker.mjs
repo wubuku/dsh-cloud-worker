@@ -319,6 +319,18 @@ export class CloudHttpWorker {
     const rawSessionId = payload.sessionId || `sess_${randomUUID().slice(0, 12)}`
     const sessionId = SessionId(rawSessionId)
 
+    const uiStateCheck = validateUiState(payload.uiState)
+    if (!uiStateCheck.ok) {
+      res.writeHead(400, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({
+        type: 'turn_error',
+        sessionId,
+        code: 'INVALID_UI_STATE',
+        message: uiStateCheck.error,
+      }))
+      return
+    }
+
     if (this.#inFlightTurns.has(sessionId)) {
       res.writeHead(409, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({
@@ -437,6 +449,9 @@ export class CloudHttpWorker {
           proposals.push(proposal)
           writeFrame({ type: 'approval_required', proposal })
         }
+        entry.turnUiCommandSink.current = (evt) => {
+          writeFrame({ type: 'ui_command', ...evt })
+        }
         tokenRefreshCtl = this.#startTokenRefresh(entry, payload, sessionId)
 
         clearTimeout(entry.evictTimer)
@@ -510,6 +525,8 @@ export class CloudHttpWorker {
             if (callId) activeToolCalls.delete(callId)
             const durationMs = meta ? Math.max(0, Date.now() - meta.startedAtMs) : undefined
             const summary = summarizeToolResultContent(event.data.message?.content, event.data.error, 300)
+            const resultMeta = event.data?.meta
+            const hasResultMeta = resultMeta !== null && typeof resultMeta === 'object' && !Array.isArray(resultMeta)
             writeFrame({
               type: 'tool_result',
               seq: event.seq,
@@ -518,6 +535,8 @@ export class CloudHttpWorker {
               isError: event.data.message?.isError === true,
               ...(durationMs !== undefined ? { durationMs } : {}),
               ...(summary ? { summary } : {}),
+              ...(hasResultMeta && resultMeta.presentation !== undefined ? { presentation: resultMeta.presentation } : {}),
+              ...(hasResultMeta && resultMeta.presentationTruncated === true ? { presentationTruncated: true } : {}),
             })
           } else if (event.type === 'turn/end') {
             turnEndReason = event.data?.reason?.kind ?? 'completed'
@@ -528,8 +547,9 @@ export class CloudHttpWorker {
         const workspaceReminder = formatWorkspaceReminder(
           Boolean(entry.turnScope.current.vfsBaseUrl),
           entry.turnScope.current.workspaceTaskGuidance)
+        const uiStateReminder = formatUiStateReminder(uiStateCheck.normalized)
         const promptText = payload.prompt?.text ?? ''
-        const combinedText = [workspaceReminder, skillsReminder, promptText]
+        const combinedText = [workspaceReminder, skillsReminder, uiStateReminder, promptText]
           .filter(Boolean).join('\n\n')
 
         try {
@@ -550,6 +570,7 @@ export class CloudHttpWorker {
           offSessionEvent()
           if (entry) {
             entry.turnSink.current = undefined
+            entry.turnUiCommandSink.current = undefined
             entry.turnAuth.current = undefined
             entry.turnAuth.refresh = undefined
             entry.refreshPromise = undefined
@@ -818,6 +839,7 @@ export class CloudHttpWorker {
     }
 
     const turnSink = { current: undefined }
+    const turnUiCommandSink = { current: undefined }
     const turnAuth = { current: opts.delegatedAuth }
     const turnBudget = { current: opts.budget }
     const turnSkills = { current: Array.isArray(opts.availableSkills) ? opts.availableSkills : [] }
@@ -847,6 +869,7 @@ export class CloudHttpWorker {
         internalSecret: this.internalSecret,
         fetchImpl: this.fetchImpl,
         onProposal: (proposal) => turnSink.current?.(proposal),
+        onUiCommand: (evt) => turnUiCommandSink.current?.(evt),
       })
       registerReadOnlySkillTools(agentCtx, {
         sessionId,
@@ -899,6 +922,7 @@ export class CloudHttpWorker {
       turnActive: false,
       abortReason: undefined,
       turnSink,
+      turnUiCommandSink,
       turnAuth,
       turnBudget,
       turnSkills,
@@ -926,6 +950,59 @@ export class CloudHttpWorker {
     await entry.handle.dispose()
     this.persistence?.clearTurnScope?.(sessionId)
   }
+}
+
+export const MAX_UI_STATE_BYTES = 8_192
+
+function isPlainJsonObject(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+function canonicalizeJson(value) {
+  if (Array.isArray(value)) return value.map(canonicalizeJson)
+  if (isPlainJsonObject(value)) {
+    const out = {}
+    for (const key of Object.keys(value).sort()) {
+      const v = value[key]
+      if (v !== undefined) out[key] = canonicalizeJson(v)
+    }
+    return out
+  }
+  return value
+}
+
+export function validateUiState(uiState, maxBytes = MAX_UI_STATE_BYTES) {
+  if (uiState === undefined || uiState === null) {
+    return { ok: true, normalized: null }
+  }
+  if (!isPlainJsonObject(uiState)) {
+    return { ok: false, error: `uiState must be a plain JSON object <= ${maxBytes} bytes` }
+  }
+  let serialized
+  let normalized
+  try {
+    normalized = canonicalizeJson(uiState)
+    serialized = JSON.stringify(normalized)
+  } catch {
+    return { ok: false, error: `uiState must be a plain JSON object <= ${maxBytes} bytes` }
+  }
+  if (typeof serialized !== 'string' || Buffer.byteLength(serialized, 'utf8') > maxBytes) {
+    return { ok: false, error: `uiState exceeds limit (${maxBytes} bytes)` }
+  }
+  return { ok: true, normalized, serialized }
+}
+
+export function formatUiStateReminder(uiState) {
+  if (!uiState || !isPlainJsonObject(uiState) || Object.keys(uiState).length === 0) return ''
+  const serialized = JSON.stringify(canonicalizeJson(uiState))
+  return [
+    '[Current UI Context (read-only snapshot for this turn)]',
+    '<ui_state>',
+    serialized,
+    '</ui_state>',
+  ].join('\n')
 }
 
 export function summarizeToolResultContent(content, error, maxChars = 300) {

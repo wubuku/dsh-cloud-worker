@@ -30,6 +30,10 @@
   "provider": "cloud-proxy",
   "model": "public-model-id",
   "prompt": { "text": "帮我按规范检查并整理当前工作区资料" },
+  "uiState": {
+    "route": "/projects/proj-001/storyboard",
+    "selectedIds": ["panel-01"]
+  },
   "budget": { "maxSteps": 12, "maxToolCalls": 24, "maxWallClockMs": 120000 },
   "workspaceTaskGuidance": {
     "planPaths": ["/session/plan.md", "/session/progress.md"],
@@ -61,6 +65,7 @@
 }
 ```
 
+- `uiState`（可选 JSON 对象，≤ 8 KiB）：当前前端只读界面上下文快照（如路由、选中对象、当前面板）。Worker 会在进入流式响应前 fail-closed 校验类型与大小（非普通对象或超限返回 HTTP `400 INVALID_UI_STATE`），并以键排序后的规范化 JSON 包裹在 `<ui_state>...</ui_state>` 块中注入本轮用户消息（与 `workspaceTaskGuidance`、`availableSkills` 提醒并列）。
 - `enableVideoProposalTool`（可选布尔）：是否在本会话中注册高成本视频确认提案工具 `propose_video_generation`，未传时回退环境变量 `ENABLE_VIDEO_PROPOSAL_TOOL`（默认 `false`，不注册）。
 - `delegatedAuth.mcpToolPrefix`（可选字符串）：覆盖本次 Turn 的 MCP 公开工具前缀（格式化为 `mcp__<prefix>__<rawName>`），未传时回退 `MCP_TOOL_PREFIX`（默认 `cloud`）。同会话切换前缀或 `enableVideoProposalTool` 时，Worker 自动驱逐并重建句柄防止工具集串味。
 
@@ -71,12 +76,15 @@
 - `{ "type": "reasoning_delta", "delta" }`（可选思考过程实时增量，旧控制面可按未知帧安全忽略）
 - `{ "type": "text_delta", "delta" }`
 - `{ "type": "tool_call", "seq", "callId", "name", "args" }`
-- `{ "type": "tool_result", "seq", "callId", "name?", "isError", "durationMs?", "summary?" }`（`callId` 与前置 `tool_call.callId` 严格对应；`summary` 为仅提取纯文本块并截断至 ≤ 300 字符的摘要，不含二进制/图片字节）
+- `{ "type": "ui_command", "callId", "name", "command", "args?" }`（可选轻量前端联动指令，来自成功 MCP 工具响应的 `_meta.dshControl.uiCommands`，在对应 `tool_result` 之前输出；单次调用最多 8 条且总序列化字节 ≤ 4 KiB）
+- `{ "type": "tool_result", "seq", "callId", "name?", "isError", "durationMs?", "summary?", "presentation?", "presentationTruncated?" }`（`callId` 与前置 `tool_call.callId` 严格对应；`summary` 为仅提取纯文本块并截断至 ≤ 300 字符的摘要，不含二进制/图片字节；`presentation` 为经清洗且 ≤ 16 KiB 的结构化展示元数据，同步落盘在 DSH `tool/result` 事件 `data.meta` 中用于会话回放；超限或含 > 2 KiB 内联 base64 data URI 时不输出 `presentation` 而置 `presentationTruncated: true`）
 - `{ "type": "approval_required", "proposal": { ... } }`
 - `{ "type": "turn_ended", "sessionId", "seq", "reason", "lastDurableSeq", "proposals", "usage": { "inputTokens", "outputTokens", "totalTokens", "steps", "toolCalls" } }`（常见 `reason`：`completed`、`cancelled_remotely`、`wall_clock_timeout`、`worker_draining`）
-- `{ "type": "turn_error", "sessionId", "code", "message" }`（如 `LEASE_LOST`、`AUTH_REJECTED`、`WORKER_ERROR`）
+- `{ "type": "turn_error", "sessionId", "code", "message" }`（如 `INVALID_UI_STATE`、`LEASE_LOST`、`AUTH_REJECTED`、`WORKER_ERROR`）
 
-错误 HTTP 状态码：`400`（缺 `tenantId`）、`401`（密钥不匹配）、`403`（`TENANT_MISMATCH`）、`409`（`SESSION_BUSY`）、`413`（超过 `MAX_BODY_BYTES` 1 MiB）、`503`（`WORKER_DRAINING`）。
+单次工具触发 Generative UI 侧带时的帧顺序约定：`tool_call` → `ui_command`*（0..8）→ `approval_required`? → `tool_result` → `turn_ended`（含 `proposals`）。
+
+错误 HTTP 状态码：`400`（缺 `tenantId` 或 `INVALID_UI_STATE`）、`401`（密钥不匹配）、`403`（`TENANT_MISMATCH`）、`409`（`SESSION_BUSY`）、`413`（超过 `MAX_BODY_BYTES` 1 MiB）、`503`（`WORKER_DRAINING`）。
 
 ---
 
@@ -120,6 +128,13 @@
   - `X-Allowed-Domains`（`allowedDomains` 非空时以逗号拼接）
 - 公开工具名按 `mcp__<prefix>__<rawName>` 格式化，默认前缀 `cloud`，支持 `MCP_TOOL_PREFIX` 与 Turn 级 `delegatedAuth.mcpToolPrefix` 覆盖。
 - 若 `tools/call` 返回 `401` 且当前 Turn 配置了滚动续签，Worker 会触发一次单飞按需刷新并重试该次调用。
+- **Generative UI 侧带协议（MCP `result._meta`）**：
+  - `_meta.dshPresentation`（或兼容别名 `_meta.presentation`，前者优先）：结构化展示载荷（JSON 对象或数组，≤ 16 KiB，禁止含 > 2 KiB 的内联 `data:*;base64,` URI）。Worker 会将其从回传给 LLM 的工具文本中剥离（不污染模型上下文），并通过 DSH 原生 `output.presentationMeta` 绑定到对应 `callId` 的 `tool/result` 事件 `data.meta`（实时 NDJSON 与持久化回放一致，并发工具调用零串扰）。
+  - `_meta.dshControl`（仅在 `result.isError !== true` 时生效，fail-closed）：
+    - `uiCommands`：轻量前端指令数组 `[{ command, args? }]`（最多 8 条、总计 ≤ 4 KiB），逐条发射为 `ui_command` 帧；
+    - `proposal`：非空普通 JSON 对象，发射 `approval_required` 帧并汇总进 `turn_ended.proposals`；
+    - `concludeTurn: true`：调用 DSH 原生 `exec.concludeTurn()` 提前干净结束当前 Turn（不再进入下一步 LLM 推理）。
+  - 以上三个侧带键在进入模型上下文前均会被剥离；`_meta` 中其他无关业务字段保持原样透传，若剥离后 `_meta` 为空则删除整个 `_meta` 键。
 
 ### 2.5 项目虚拟工作区（`VFS_BASE_URL` 或 `delegatedAuth.vfsBaseUrl`）
 

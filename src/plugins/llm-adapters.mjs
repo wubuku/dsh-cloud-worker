@@ -336,6 +336,38 @@ export class ScriptedDemoLlmAdapter extends LlmAdapter {
       }
     }
 
+    if (!hasToolResult) {
+      const mcpMatch = lastUserText.match(/\[mcp:([A-Za-z0-9_.-]+)(?::(\{[\s\S]*?\}))?\]/)
+      if (mcpMatch) {
+        const rawToolName = mcpMatch[1]
+        let parsedArgs = {}
+        if (mcpMatch[2]) {
+          try {
+            const candidate = JSON.parse(mcpMatch[2])
+            if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+              parsedArgs = candidate
+            }
+          } catch {
+            parsedArgs = {}
+          }
+        }
+        const toolName = this.publicToolName(rawToolName)
+        const toolArgs = JSON.stringify(parsedArgs)
+        const callId = `call_${randomUUID().slice(0, 8)}`
+        const tIdx = nextBlockIndex++
+        yield { type: 'block-start', index: tIdx, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index: tIdx, id: callId, name: toolName, argumentsDelta: toolArgs }
+        yield {
+          type: 'block-end',
+          index: tIdx,
+          block: { type: 'tool-call', id: callId, name: toolName, arguments: toolArgs },
+        }
+        yield { type: 'usage', usage: { inputTokens: 320, outputTokens: 48, totalTokens: 368 } }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        return
+      }
+    }
+
     if (!hasToolResult && /\[force-tool\]/.test(lastUserText)) {
       const wantsVideo = /生成视频|提交视频|video/i.test(lastUserText)
       const toolName = wantsVideo

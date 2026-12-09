@@ -348,3 +348,36 @@ test('summarizeToolResultContent extracts text, truncates at bound, and falls ba
     'path not allowed',
   )
 })
+
+test('cloud-demo [mcp:...] hook dispatches generic MCP tools with optional JSON args and composes with [reasoning]', async () => {
+  const adapter = new ScriptedDemoLlmAdapter({ mcpToolPrefix: 'scenemill' })
+  const user = (text) => ({ role: 'user', content: [{ type: 'text', text }] })
+
+  // No args
+  const noArgs = await firstToolCall(adapter, [user('[mcp:scenemill_character_list] 检查角色')])
+  assert.equal(noArgs.toolBlock.name, 'mcp__scenemill__scenemill_character_list')
+  assert.deepEqual(JSON.parse(noArgs.toolBlock.arguments), {})
+
+  // With JSON args
+  const withArgs = await firstToolCall(adapter, [
+    user('[mcp:scenemill_character_list:{"projectId":"proj-9","limit":5}] 检查角色'),
+  ])
+  assert.equal(withArgs.toolBlock.name, 'mcp__scenemill__scenemill_character_list')
+  assert.deepEqual(JSON.parse(withArgs.toolBlock.arguments), { projectId: 'proj-9', limit: 5 })
+
+  // Composed with [reasoning:...] preserves sequential block indices
+  const chunks = []
+  for await (const chunk of adapter.stream({
+    messages: [user('[reasoning:准备调用MCP工具] [mcp:scenemill_character_list:{"projectId":"p1"}]')],
+  })) {
+    chunks.push(chunk)
+  }
+  const reasoningStart = chunks.find((c) => c.type === 'block-start' && c.blockType === 'reasoning')
+  const toolStart = chunks.find((c) => c.type === 'block-start' && c.blockType === 'tool-call')
+  const toolEnd = chunks.find((c) => c.type === 'block-end' && c.block?.type === 'tool-call')
+  assert.ok(reasoningStart && toolStart)
+  assert.equal(reasoningStart.index, 0)
+  assert.equal(toolStart.index, 1)
+  assert.equal(toolEnd?.block?.name, 'mcp__scenemill__scenemill_character_list')
+  assert.deepEqual(JSON.parse(toolEnd.block.arguments), { projectId: 'p1' })
+})

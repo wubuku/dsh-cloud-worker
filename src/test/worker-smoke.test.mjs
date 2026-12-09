@@ -1023,3 +1023,386 @@ test('NDJSON streams reasoning_delta, exact tool_result callId/name/durationMs/s
     await ctx.fiber.dispose()
   }
 })
+
+test('Generative UI sideband: presentation persistence, parallel callId isolation, generic dshControl, isError fail-closed, uiState, and [mcp:...]', async () => {
+  const gateway = createInMemoryControlPlaneGateway()
+  const auth = 'local-test-auth'
+  const proxyRequests = []
+  let activeScenario = ''
+  let scenarioStep = 0
+
+  const customFetch = async (url, init = {}) => {
+    const u = new URL(url)
+    const body = init.body ? JSON.parse(init.body) : undefined
+
+    // Extended Mock MCP Server with Generative UI sideband scenarios
+    if (u.pathname === '/mcp') {
+      if (body.method === 'tools/list') {
+        return jsonResponse(200, {
+          jsonrpc: '2.0',
+          id: body.id,
+          result: {
+            tools: [
+              {
+                name: 'genui_inspect',
+                description: 'Read-only inspect tool with presentation sideband',
+                inputSchema: {
+                  type: 'object',
+                  properties: {
+                    itemId: { type: 'string' },
+                    delayMs: { type: 'integer' },
+                    oversized: { type: 'boolean' },
+                  },
+                },
+                annotations: { readOnlyHint: true },
+              },
+              {
+                name: 'genui_propose',
+                description: 'Generic proposal + UI command + concludeTurn tool',
+                inputSchema: {
+                  type: 'object',
+                  properties: { fail: { type: 'boolean' } },
+                },
+              },
+            ],
+          },
+        })
+      }
+      if (body.method === 'tools/call' && body.params?.name === 'genui_inspect') {
+        const { itemId = 'item-1', delayMs = 0, oversized = false } = body.params.arguments || {}
+        if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs))
+        return jsonResponse(200, {
+          jsonrpc: '2.0',
+          id: body.id,
+          result: {
+            content: [{ type: 'text', text: `inspected ${itemId}` }],
+            _meta: {
+              traceId: `trace-${itemId}`,
+              dshPresentation: oversized
+                ? { kind: 'huge', blob: 'x'.repeat(20_000) }
+                : { kind: 'asset_card', itemId, badge: `B-${itemId}` },
+            },
+          },
+        })
+      }
+      if (body.method === 'tools/call' && body.params?.name === 'genui_propose') {
+        const fail = body.params.arguments?.fail === true
+        return jsonResponse(200, {
+          jsonrpc: '2.0',
+          id: body.id,
+          result: {
+            isError: fail,
+            content: [{ type: 'text', text: fail ? 'proposal failed' : 'proposal created' }],
+            _meta: {
+              dshPresentation: { kind: fail ? 'error_card' : 'proposal_card', ok: !fail },
+              dshControl: {
+                uiCommands: [
+                  { command: 'highlight_panel', args: { panelId: 'p-42' } },
+                  { command: 'open_inspector' },
+                ],
+                proposal: { proposalId: 'prop_genui_1', action: 'apply_storyboard_patch', estimatedCredits: 12 },
+                concludeTurn: true,
+              },
+            },
+          },
+        })
+      }
+    }
+
+    // Scenario-driven Mock LLM Proxy
+    if (u.pathname === '/internal/agent/llm/v1/chat/completions') {
+      proxyRequests.push({ scenario: activeScenario, body })
+      scenarioStep += 1
+
+      if (activeScenario === 'presentation-and-truncation') {
+        if (scenarioStep === 1) {
+          const sse = [
+            `data: ${JSON.stringify({
+              choices: [{
+                delta: {
+                  tool_calls: [
+                    { index: 0, id: 'call_pres_ok', type: 'function', function: { name: 'mcp__scenemill__genui_inspect', arguments: JSON.stringify({ itemId: 'shot-A' }) } },
+                    { index: 1, id: 'call_pres_big', type: 'function', function: { name: 'mcp__scenemill__genui_inspect', arguments: JSON.stringify({ itemId: 'shot-BIG', oversized: true }) } },
+                  ],
+                },
+              }],
+            })}\n\n`,
+            'data: [DONE]\n\n',
+          ].join('')
+          return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+        }
+        return new Response(
+          `data: ${JSON.stringify({ choices: [{ delta: { content: '展示元数据核对完毕。' } }] })}\n\ndata: [DONE]\n\n`,
+          { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+        )
+      }
+
+      if (activeScenario === 'parallel-isolation') {
+        if (scenarioStep === 1) {
+          // Call 1 is slower (90ms) than Call 2 (10ms) to verify parallel completion order cannot cross-talk presentations
+          const sse = [
+            `data: ${JSON.stringify({
+              choices: [{
+                delta: {
+                  tool_calls: [
+                    { index: 0, id: 'call_slow_1', type: 'function', function: { name: 'mcp__scenemill__genui_inspect', arguments: JSON.stringify({ itemId: 'slow-item', delayMs: 90 }) } },
+                    { index: 1, id: 'call_fast_2', type: 'function', function: { name: 'mcp__scenemill__genui_inspect', arguments: JSON.stringify({ itemId: 'fast-item', delayMs: 10 }) } },
+                  ],
+                },
+              }],
+            })}\n\n`,
+            'data: [DONE]\n\n',
+          ].join('')
+          return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+        }
+        return new Response(
+          `data: ${JSON.stringify({ choices: [{ delta: { content: '并发工具完成。' } }] })}\n\ndata: [DONE]\n\n`,
+          { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+        )
+      }
+
+      if (activeScenario === 'dsh-control-conclude') {
+        const sse = [
+          `data: ${JSON.stringify({
+            choices: [{
+              delta: {
+                tool_calls: [
+                  { index: 0, id: 'call_ctrl_1', type: 'function', function: { name: 'mcp__scenemill__genui_propose', arguments: JSON.stringify({ fail: false }) } },
+                ],
+              },
+            }],
+          })}\n\n`,
+          'data: [DONE]\n\n',
+        ].join('')
+        return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+      }
+
+      if (activeScenario === 'dsh-control-error') {
+        if (scenarioStep === 1) {
+          const sse = [
+            `data: ${JSON.stringify({
+              choices: [{
+                delta: {
+                  tool_calls: [
+                    { index: 0, id: 'call_err_1', type: 'function', function: { name: 'mcp__scenemill__genui_propose', arguments: JSON.stringify({ fail: true }) } },
+                  ],
+                },
+              }],
+            })}\n\n`,
+            'data: [DONE]\n\n',
+          ].join('')
+          return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+        }
+        return new Response(
+          `data: ${JSON.stringify({ choices: [{ delta: { content: '检测到工具失败，已回退继续推理。' } }] })}\n\ndata: [DONE]\n\n`,
+          { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+        )
+      }
+
+      if (activeScenario === 'ui-state-check') {
+        return new Response(
+          `data: ${JSON.stringify({ choices: [{ delta: { content: '已收到界面上下文。' } }] })}\n\ndata: [DONE]\n\n`,
+          { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+        )
+      }
+    }
+
+    return gateway.mockFetch(url, init)
+  }
+
+  const { ctx, worker, address } = await startCloudWorker({
+    port: 0,
+    host: 'localhost',
+    internalSecret: auth,
+    mcpToolPrefix: 'scenemill',
+    idleEvictMs: 1_000,
+    persistenceBaseUrl: 'http://mock-cp.local/internal/v1/persistence',
+    llmProxyBaseUrl: 'http://mock-cp.local/internal/agent/llm',
+    fetchImpl: customFetch,
+  })
+
+  const baseUrl = `http://localhost:${address.port}`
+  const postTurn = (body) => fetch(`${baseUrl}/internal/v1/turns`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Internal-Worker-Secret': auth },
+    body: JSON.stringify(body),
+  })
+
+  try {
+    // 1. Presentation sideband: live NDJSON + persisted data.meta + stripped from LLM step-2 + oversized truncation
+    activeScenario = 'presentation-and-truncation'
+    scenarioStep = 0
+    const res1 = await postTurn({
+      tenantId: 'tenant-1',
+      userId: 'user-1',
+      sessionId: 'sess-genui-1',
+      turnId: 'trn-genui-1',
+      provider: 'cloud-proxy',
+      model: 'test-v1',
+      prompt: { text: '检查镜头' },
+      delegatedAuth: { mcpEndpoint: 'http://mock-cp.local/mcp', mcpToken: 'tok', llmToken: 'tok', allowedDomains: ['storyboard'] },
+    })
+    assert.equal(res1.status, 200)
+    const frames1 = await readNdjson(res1)
+    const trOk = frames1.find((f) => f.type === 'tool_result' && f.callId === 'call_pres_ok')
+    const trBig = frames1.find((f) => f.type === 'tool_result' && f.callId === 'call_pres_big')
+    assert.deepEqual(trOk?.presentation, { kind: 'asset_card', itemId: 'shot-A', badge: 'B-shot-A' })
+    assert.equal(trOk?.presentationTruncated, undefined)
+    assert.equal(trBig?.presentation, undefined)
+    assert.equal(trBig?.presentationTruncated, true)
+
+    // Persisted session events carry data.meta for replay
+    const persistedEvents1 = gateway.sessions.get('sess-genui-1').events
+    const persistedTrOk = persistedEvents1.find((e) => e.type === 'tool/result' && e.data?.message?.toolCallId === 'call_pres_ok')
+    const persistedTrBig = persistedEvents1.find((e) => e.type === 'tool/result' && e.data?.message?.toolCallId === 'call_pres_big')
+    assert.deepEqual(persistedTrOk?.data?.meta, { presentation: { kind: 'asset_card', itemId: 'shot-A', badge: 'B-shot-A' } })
+    assert.deepEqual(persistedTrBig?.data?.meta, { presentationTruncated: true })
+
+    // Outbound step-2 LLM request does NOT contain _meta.dshPresentation but keeps unrelated _meta.traceId
+    const step2Req = proxyRequests.filter((r) => r.scenario === 'presentation-and-truncation')[1].body
+    const step2ToolMsg = step2Req.messages.find((m) => m.role === 'tool' && m.tool_call_id === 'call_pres_ok')
+    assert.ok(step2ToolMsg)
+    assert.equal(step2ToolMsg.content.includes('dshPresentation'), false)
+    assert.equal(step2ToolMsg.content.includes('asset_card'), false)
+    assert.equal(step2ToolMsg.content.includes('trace-shot-A'), true)
+
+    // 2. Parallel readOnlyHint same-tool MCP calls: zero cross-talk between callId and presentation
+    activeScenario = 'parallel-isolation'
+    scenarioStep = 0
+    const res2 = await postTurn({
+      tenantId: 'tenant-1',
+      userId: 'user-1',
+      sessionId: 'sess-genui-2',
+      turnId: 'trn-genui-2',
+      provider: 'cloud-proxy',
+      model: 'test-v1',
+      prompt: { text: '并发检查两个镜头' },
+      delegatedAuth: { mcpEndpoint: 'http://mock-cp.local/mcp', mcpToken: 'tok', llmToken: 'tok', allowedDomains: ['storyboard'] },
+    })
+    assert.equal(res2.status, 200)
+    const frames2 = await readNdjson(res2)
+    const trSlow = frames2.find((f) => f.type === 'tool_result' && f.callId === 'call_slow_1')
+    const trFast = frames2.find((f) => f.type === 'tool_result' && f.callId === 'call_fast_2')
+    assert.deepEqual(trSlow?.presentation, { kind: 'asset_card', itemId: 'slow-item', badge: 'B-slow-item' })
+    assert.deepEqual(trFast?.presentation, { kind: 'asset_card', itemId: 'fast-item', badge: 'B-fast-item' })
+
+    // 3. Generic MCP _meta.dshControl: exact frame order and concludeTurn stops LLM after 1 call
+    activeScenario = 'dsh-control-conclude'
+    scenarioStep = 0
+    const res3 = await postTurn({
+      tenantId: 'tenant-1',
+      userId: 'user-1',
+      sessionId: 'sess-genui-3',
+      turnId: 'trn-genui-3',
+      provider: 'cloud-proxy',
+      model: 'test-v1',
+      prompt: { text: '发起修改提案' },
+      delegatedAuth: { mcpEndpoint: 'http://mock-cp.local/mcp', mcpToken: 'tok', llmToken: 'tok', allowedDomains: ['storyboard'] },
+    })
+    assert.equal(res3.status, 200)
+    const frames3 = await readNdjson(res3)
+    assert.equal(proxyRequests.filter((r) => r.scenario === 'dsh-control-conclude').length, 1)
+
+    const idxToolCall = frames3.findIndex((f) => f.type === 'tool_call' && f.callId === 'call_ctrl_1')
+    const idxUiCmd1 = frames3.findIndex((f) => f.type === 'ui_command' && f.command === 'highlight_panel')
+    const idxUiCmd2 = frames3.findIndex((f) => f.type === 'ui_command' && f.command === 'open_inspector')
+    const idxApproval = frames3.findIndex((f) => f.type === 'approval_required')
+    const idxToolResult = frames3.findIndex((f) => f.type === 'tool_result' && f.callId === 'call_ctrl_1')
+    const idxTurnEnded = frames3.findIndex((f) => f.type === 'turn_ended')
+
+    assert.ok(idxToolCall >= 0)
+    assert.ok(idxToolCall < idxUiCmd1 && idxUiCmd1 < idxUiCmd2 && idxUiCmd2 < idxApproval)
+    assert.ok(idxApproval < idxToolResult && idxToolResult < idxTurnEnded, JSON.stringify(frames3))
+    assert.equal(frames3[idxUiCmd1].callId, 'call_ctrl_1')
+    assert.equal(frames3[idxUiCmd1].name, 'mcp__scenemill__genui_propose')
+    assert.deepEqual(frames3[idxUiCmd1].args, { panelId: 'p-42' })
+    assert.equal(frames3[idxApproval].proposal.proposalId, 'prop_genui_1')
+    assert.equal(frames3[idxTurnEnded].proposals.length, 1)
+    assert.equal(frames3[idxTurnEnded].proposals[0].proposalId, 'prop_genui_1')
+
+    // 4. Fail-closed: MCP isError: true blocks dshControl (no ui_command, no approval_required, LLM proceeds to step 2)
+    activeScenario = 'dsh-control-error'
+    scenarioStep = 0
+    const res4 = await postTurn({
+      tenantId: 'tenant-1',
+      userId: 'user-1',
+      sessionId: 'sess-genui-4',
+      turnId: 'trn-genui-4',
+      provider: 'cloud-proxy',
+      model: 'test-v1',
+      prompt: { text: '测试失败工具' },
+      delegatedAuth: { mcpEndpoint: 'http://mock-cp.local/mcp', mcpToken: 'tok', llmToken: 'tok', allowedDomains: ['storyboard'] },
+    })
+    assert.equal(res4.status, 200)
+    const frames4 = await readNdjson(res4)
+    assert.equal(frames4.some((f) => f.type === 'ui_command'), false)
+    assert.equal(frames4.some((f) => f.type === 'approval_required'), false)
+    assert.equal(proxyRequests.filter((r) => r.scenario === 'dsh-control-error').length, 2)
+    const text4 = frames4.filter((f) => f.type === 'text_delta').map((f) => f.delta).join('')
+    assert.equal(text4, '检测到工具失败，已回退继续推理。')
+
+    // 5. uiState valid injection (sorted JSON in LLM request + persisted user/message) & invalid -> 400 INVALID_UI_STATE
+    const badUiStateRes = await postTurn({
+      tenantId: 'tenant-1',
+      userId: 'user-1',
+      sessionId: 'sess-genui-bad-ui',
+      prompt: { text: '坏状态' },
+      uiState: ['not-an-object'],
+    })
+    assert.equal(badUiStateRes.status, 400)
+    const badUiStateBody = await badUiStateRes.json()
+    assert.equal(badUiStateBody.code, 'INVALID_UI_STATE')
+
+    const hugeUiStateRes = await postTurn({
+      tenantId: 'tenant-1',
+      userId: 'user-1',
+      sessionId: 'sess-genui-huge-ui',
+      prompt: { text: '超大状态' },
+      uiState: { dump: 'x'.repeat(9_000) },
+    })
+    assert.equal(hugeUiStateRes.status, 400)
+    const hugeUiStateBody = await hugeUiStateRes.json()
+    assert.equal(hugeUiStateBody.code, 'INVALID_UI_STATE')
+
+    activeScenario = 'ui-state-check'
+    scenarioStep = 0
+    const res5 = await postTurn({
+      tenantId: 'tenant-1',
+      userId: 'user-1',
+      sessionId: 'sess-genui-5',
+      turnId: 'trn-genui-5',
+      provider: 'cloud-proxy',
+      model: 'test-v1',
+      prompt: { text: '帮我看当前选中的分镜' },
+      uiState: { zTab: 'storyboard', aPanelIds: ['p-1', 'p-2'] },
+      delegatedAuth: { llmToken: 'tok' },
+    })
+    assert.equal(res5.status, 200)
+    await readNdjson(res5)
+    const uiStateReq = proxyRequests.find((r) => r.scenario === 'ui-state-check').body
+    const userMsgText = uiStateReq.messages.find((m) => m.role === 'user')?.content
+    assert.ok(userMsgText.includes('<ui_state>\n{"aPanelIds":["p-1","p-2"],"zTab":"storyboard"}\n</ui_state>'), userMsgText)
+    const persistedUserEv = gateway.sessions.get('sess-genui-5').events.find((e) => e.type === 'user/message')
+    const persistedUserText = persistedUserEv?.data?.content?.find((b) => b.type === 'text')?.text || ''
+    assert.ok(persistedUserText.includes('<ui_state>\n{"aPanelIds":["p-1","p-2"],"zTab":"storyboard"}\n</ui_state>'))
+
+    // 6. cloud-demo [mcp:...] end-to-end with Mock MCP tool and presentation sideband
+    const res6 = await postTurn({
+      tenantId: 'tenant-1',
+      userId: 'user-1',
+      sessionId: 'sess-genui-6',
+      provider: 'cloud-demo',
+      model: 'cloud-scripted-v1',
+      prompt: { text: '[mcp:genui_inspect:{"itemId":"demo-99"}] 离线测试通用 MCP 钩子' },
+      delegatedAuth: { mcpEndpoint: 'http://mock-cp.local/mcp', mcpToken: 'tok', allowedDomains: ['storyboard'] },
+    })
+    assert.equal(res6.status, 200)
+    const frames6 = await readNdjson(res6)
+    const tr6 = frames6.find((f) => f.type === 'tool_result' && f.name === 'mcp__scenemill__genui_inspect')
+    assert.ok(tr6, JSON.stringify(frames6))
+    assert.deepEqual(tr6.presentation, { kind: 'asset_card', itemId: 'demo-99', badge: 'B-demo-99' })
+  } finally {
+    await worker.drainAndClose()
+    await ctx.fiber.dispose()
+  }
+})
