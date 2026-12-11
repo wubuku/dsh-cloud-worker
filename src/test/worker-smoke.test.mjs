@@ -1381,10 +1381,13 @@ test('Generative UI sideband: presentation persistence, parallel callId isolatio
     await readNdjson(res5)
     const uiStateReq = proxyRequests.find((r) => r.scenario === 'ui-state-check').body
     const userMsgText = uiStateReq.messages.find((m) => m.role === 'user')?.content
-    assert.ok(userMsgText.includes('<ui_state>\n{"aPanelIds":["p-1","p-2"],"zTab":"storyboard"}\n</ui_state>'), userMsgText)
+    assert.ok(userMsgText.includes('[当前环境上下文（系统自动同步，仅反映当前界面与工作区状态）]'), userMsgText)
+    assert.ok(userMsgText.includes('- aPanelIds：p-1、p-2'), userMsgText)
+    assert.ok(userMsgText.includes('- zTab：storyboard'), userMsgText)
     const persistedUserEv = gateway.sessions.get('sess-genui-5').events.find((e) => e.type === 'user/message')
     const persistedUserText = persistedUserEv?.data?.content?.find((b) => b.type === 'text')?.text || ''
-    assert.ok(persistedUserText.includes('<ui_state>\n{"aPanelIds":["p-1","p-2"],"zTab":"storyboard"}\n</ui_state>'))
+    assert.ok(persistedUserText.includes('- aPanelIds：p-1、p-2'))
+    assert.ok(persistedUserText.includes('- zTab：storyboard'))
 
     // 6. cloud-demo [mcp:...] end-to-end with Mock MCP tool and presentation sideband
     const res6 = await postTurn({

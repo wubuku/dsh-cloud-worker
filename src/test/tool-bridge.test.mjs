@@ -176,7 +176,22 @@ test('validateUiState and formatUiStateReminder validate bounds and produce dete
   assert.equal(formatUiStateReminder(null), '')
   assert.equal(formatUiStateReminder({}), '')
   const reminder = formatUiStateReminder(check.normalized)
-  assert.match(reminder, /^\[Current UI Context \(read-only snapshot for this turn\)\]\n<ui_state>\n/)
-  assert.ok(reminder.includes('{"aSelection":{"first":1,"second":2},"zRoute":"/storyboard"}'))
-  assert.ok(reminder.endsWith('\n</ui_state>'))
+  assert.match(reminder, /^\[当前环境上下文（系统自动同步，仅反映当前界面与工作区状态）\]\n/)
+  assert.ok(reminder.includes('- aSelection：first: 1；second: 2'), reminder)
+  assert.ok(reminder.includes('- zRoute：/storyboard'), reminder)
+
+  const richReminder = formatUiStateReminder({
+    projectId: 'prj_123',
+    projectName: 'Test3',
+    areaLabel: '资产库',
+    route: '/projects/prj_123/world',
+    scopeProfile: 'WORLD_ASSETS',
+    selectedIds: ['ast_1', 'ast_2'],
+    extra: { activeTab: 'characters' },
+  })
+  assert.ok(richReminder.includes('- 当前项目：Test3（projectId: prj_123）'), richReminder)
+  assert.ok(richReminder.includes('- 当前页面：资产库（路由：/projects/prj_123/world）'), richReminder)
+  assert.ok(richReminder.includes('- 当前助手作用域：WORLD_ASSETS'), richReminder)
+  assert.ok(richReminder.includes('- 当前选中项：ast_1、ast_2'), richReminder)
+  assert.ok(richReminder.includes('- activeTab：characters'), richReminder)
 })

@@ -994,14 +994,109 @@ export function validateUiState(uiState, maxBytes = MAX_UI_STATE_BYTES) {
   return { ok: true, normalized, serialized }
 }
 
+function formatUiStateScalar(value) {
+  if (value === null || value === undefined) return ''
+  if (typeof value === 'string') return value.trim()
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value)
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => {
+        if (isPlainJsonObject(item)) {
+          if (typeof item.label === 'string' && item.label.trim()) {
+            const meta = [item.kind, item.id].filter(Boolean).join(': ')
+            return meta ? `${item.label.trim()}（${meta}）` : item.label.trim()
+          }
+          return Object.entries(item)
+            .filter(([, v]) => v !== undefined && v !== null && v !== '')
+            .map(([k, v]) => `${k}=${formatUiStateScalar(v)}`)
+            .join(', ')
+        }
+        return formatUiStateScalar(item)
+      })
+      .filter(Boolean)
+      .join('、')
+  }
+  if (isPlainJsonObject(value)) {
+    return Object.entries(value)
+      .filter(([, v]) => v !== undefined && v !== null && v !== '')
+      .map(([k, v]) => `${k}: ${formatUiStateScalar(v)}`)
+      .join('；')
+  }
+  return String(value)
+}
+
 export function formatUiStateReminder(uiState) {
   if (!uiState || !isPlainJsonObject(uiState) || Object.keys(uiState).length === 0) return ''
-  const serialized = JSON.stringify(canonicalizeJson(uiState))
+  const canonical = canonicalizeJson(uiState)
+  const lines = []
+  const consumed = new Set()
+
+  const take = (key) => {
+    consumed.add(key)
+    const val = canonical[key]
+    if (val === undefined || val === null) return null
+    if (typeof val === 'string' && val.trim() === '') return null
+    if (Array.isArray(val) && val.length === 0) return null
+    if (isPlainJsonObject(val) && Object.keys(val).length === 0) return null
+    return val
+  }
+
+  const projectName = take('projectName')
+  const projectId = take('projectId')
+  if (projectName && projectId) {
+    lines.push(`- 当前项目：${projectName}（projectId: ${projectId}）`)
+  } else if (projectName) {
+    lines.push(`- 当前项目：${projectName}`)
+  } else if (projectId) {
+    lines.push(`- 当前项目 ID：${projectId}`)
+  }
+
+  const areaLabel = take('areaLabel')
+  const route = take('route')
+  if (areaLabel && route) {
+    lines.push(`- 当前页面：${areaLabel}（路由：${route}）`)
+  } else if (areaLabel) {
+    lines.push(`- 当前页面：${areaLabel}`)
+  } else if (route) {
+    lines.push(`- 当前路由：${route}`)
+  }
+
+  const knownLabels = [
+    ['scopeProfile', '当前助手作用域'],
+    ['canvasId', '当前画布 ID'],
+    ['episodeId', '当前剧集 ID'],
+    ['sceneId', '当前场次 ID'],
+    ['selectedIds', '当前选中项'],
+    ['contextRefs', '关联上下文引用'],
+  ]
+  for (const [key, label] of knownLabels) {
+    const val = take(key)
+    if (val !== null) {
+      const text = formatUiStateScalar(val)
+      if (text) lines.push(`- ${label}：${text}`)
+    }
+  }
+
+  const extra = take('extra')
+  if (isPlainJsonObject(extra)) {
+    for (const key of Object.keys(extra).sort()) {
+      const text = formatUiStateScalar(extra[key])
+      if (text) lines.push(`- ${key}：${text}`)
+    }
+  }
+
+  for (const key of Object.keys(canonical).sort()) {
+    if (consumed.has(key)) continue
+    const val = canonical[key]
+    if (val === undefined || val === null) continue
+    const text = formatUiStateScalar(val)
+    if (text) lines.push(`- ${key}：${text}`)
+  }
+
+  if (lines.length === 0) return ''
   return [
-    '[Current UI Context (read-only snapshot for this turn)]',
-    '<ui_state>',
-    serialized,
-    '</ui_state>',
+    '[当前环境上下文（系统自动同步，仅反映当前界面与工作区状态）]',
+    ...lines,
   ].join('\n')
 }
 
