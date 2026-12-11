@@ -1,5 +1,7 @@
 # dsh-cloud-worker Control-Plane SPI Contract (v1)
 
+> 返回 [文档中心](./README.md) · [English README](../README.md) · [简体中文 README](../README.zh.md)
+
 本文档定义业务中立的后端控制面（如 Java/Spring Boot、BOS 或其他多租户后端）与标准化 `dsh-cloud-worker` 容器之间的 HTTP/NDJSON 契约。
 
 ---

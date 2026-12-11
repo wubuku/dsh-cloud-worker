@@ -1,6 +1,6 @@
 # dsh-cloud-worker 流式思考、结构化工具历史与工具结果可观测性改进规划
 
-> **状态**：可实施规划（业务中立，无任何特定业务控制面耦合）  
+> **状态**：已完成并合入 `main`（commit `3ae4226`，已推送 `origin/main`）  
 > **日期**：2026-12-08  
 > **目标仓库**：`dsh-cloud-worker`  
 > **相关契约文档**：[SPI-CONTRACT.md](../SPI-CONTRACT.md)、[LOCAL-DEVELOPMENT.md](../LOCAL-DEVELOPMENT.md)、[cloud-demo-test-hooks.md](../cloud-demo-test-hooks.md)

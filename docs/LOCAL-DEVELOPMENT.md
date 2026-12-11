@@ -1,5 +1,7 @@
 # dsh-cloud-worker 本地开发与联调指南
 
+> 返回 [文档中心](./README.md) · [English README](../README.md) · [简体中文 README](../README.zh.md)
+
 本文面向要在本机把 **`dsh-cloud-worker`** 与 **控制面** 一起联调的开发者。控制面可以由 Java、Kotlin、Go、Node.js、Python 等任意语言实现；Worker 只通过 HTTP/NDJSON 和回调 HTTP 与其通信，不要求特定 SDK。
 
 文档中的 Java 命令与 Spring Boot 风格示例只是常见控制面示例。请把端口、路径和密钥替换为你自己的控制面实现。
@@ -331,8 +333,8 @@ response.body().forEach(System.out::println);
 ```
 
 每一行都是一个 JSON 帧。不要假设帧数量；按 `type` 处理
-`turn_started`、`text_delta`、`tool_call`、`tool_result`、
-`approval_required`、`turn_ended`、`turn_error`。
+`turn_started`、`reasoning_delta`、`text_delta`、`tool_call`、`ui_command`、`tool_result`、
+`approval_required`、`turn_ended`、`turn_error`（对未知帧类型应安全忽略以保持向前兼容）。
 
 ### 7.2 协作取消
 
