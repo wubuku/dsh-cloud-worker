@@ -430,12 +430,15 @@ export class OpenAiCompatibleProxyLlmAdapter extends LlmAdapter {
   }
 
   async resolveModel(provider, model) {
+    const parsedDefaultMaxTokens = Number(process.env.LLM_DEFAULT_MAX_TOKENS)
     return {
       provider,
       id: model,
       name: model,
       context: { contextWindow: 128000 },
-      defaultMaxTokens: 4096,
+      defaultMaxTokens: Number.isFinite(parsedDefaultMaxTokens) && parsedDefaultMaxTokens > 0
+        ? parsedDefaultMaxTokens
+        : 16384,
       inputModalities: ['text'],
     }
   }
@@ -523,12 +526,96 @@ export class OpenAiCompatibleProxyLlmAdapter extends LlmAdapter {
     }
 
     let streamCompleted = false
+    let upstreamFinishReason = null
+
+    function* processSseLine(rawLine) {
+      const line = rawLine.trim()
+      if (!line.startsWith('data:')) return
+      const payload = line.slice(5).trim()
+      if (payload === '[DONE]' || !payload) return
+      const parsed = JSON.parse(payload)
+      if (parsed.usage && typeof parsed.usage === 'object') {
+        const u = parsed.usage
+        const inputTokens = Number(u.prompt_tokens ?? u.input_tokens ?? u.inputTokens ?? 0)
+        const outputTokens = Number(u.completion_tokens ?? u.output_tokens ?? u.outputTokens ?? 0)
+        const totalTokens = Number(u.total_tokens ?? u.totalTokens ?? (inputTokens + outputTokens))
+        usage = {
+          inputTokens: Number.isFinite(inputTokens) && inputTokens >= 0 ? inputTokens : 0,
+          outputTokens: Number.isFinite(outputTokens) && outputTokens >= 0 ? outputTokens : 0,
+          totalTokens: Number.isFinite(totalTokens) && totalTokens >= 0 ? totalTokens : 0,
+        }
+      }
+      const choice0 = parsed.choices?.[0]
+      if (typeof choice0?.finish_reason === 'string' && choice0.finish_reason) {
+        upstreamFinishReason = choice0.finish_reason
+      }
+      const delta = choice0?.delta
+      const reasoningDelta = typeof delta?.reasoning_content === 'string'
+        ? delta.reasoning_content
+        : (typeof delta?.reasoning === 'string' ? delta.reasoning : '')
+      if (reasoningDelta) {
+        yield* closeText()
+        if (!startedReasoning) {
+          startedReasoning = true
+          reasoningBlockIndex = nextBlockIndex++
+          yield { type: 'block-start', index: reasoningBlockIndex, blockType: 'reasoning' }
+        }
+        fullReasoning += reasoningDelta
+        yield { type: 'reasoning-delta', index: reasoningBlockIndex, text: reasoningDelta }
+      }
+      if (delta?.content) {
+        yield* closeReasoning()
+        if (!startedText) {
+          startedText = true
+          textBlockIndex = nextBlockIndex++
+          yield { type: 'block-start', index: textBlockIndex, blockType: 'text' }
+        }
+        fullText += delta.content
+        yield { type: 'text-delta', index: textBlockIndex, text: delta.content }
+      }
+      if (Array.isArray(delta?.tool_calls) && delta.tool_calls.length > 0) {
+        yield* closeReasoning()
+        yield* closeText()
+        for (const tc of delta.tool_calls) {
+          const key = Number.isInteger(tc.index) ? tc.index : 0
+          let acc = toolCallsByIndex.get(key)
+          if (!acc) {
+            acc = {
+              blockIndex: nextBlockIndex++,
+              id: tc.id || `call_${randomUUID().slice(0, 8)}`,
+              name: tc.function?.name || '',
+              arguments: '',
+            }
+            toolCallsByIndex.set(key, acc)
+            yield { type: 'block-start', index: acc.blockIndex, blockType: 'tool-call' }
+          }
+          if (tc.id) acc.id = tc.id
+          if (tc.function?.name) acc.name = tc.function.name
+          const argsDelta = typeof tc.function?.arguments === 'string' ? tc.function.arguments : ''
+          if (argsDelta) {
+            acc.arguments += argsDelta
+            yield {
+              type: 'tool-call-delta',
+              index: acc.blockIndex,
+              id: acc.id,
+              name: acc.name,
+              argumentsDelta: argsDelta,
+            }
+          }
+        }
+      }
+    }
+
     try {
       while (true) {
         options.signal?.throwIfAborted()
         const { done, value } = await reader.read()
         if (done) {
           streamCompleted = true
+          buffer += decoder.decode()
+          if (buffer.trim()) {
+            yield* processSseLine(buffer)
+          }
           break
         }
         buffer += decoder.decode(value, { stream: true })
@@ -536,77 +623,7 @@ export class OpenAiCompatibleProxyLlmAdapter extends LlmAdapter {
         buffer = lines.pop() ?? ''
 
         for (const rawLine of lines) {
-          const line = rawLine.trim()
-          if (!line.startsWith('data:')) continue
-          const payload = line.slice(5).trim()
-          if (payload === '[DONE]') continue
-          const parsed = JSON.parse(payload)
-          if (parsed.usage && typeof parsed.usage === 'object') {
-            const u = parsed.usage
-            const inputTokens = Number(u.prompt_tokens ?? u.input_tokens ?? u.inputTokens ?? 0)
-            const outputTokens = Number(u.completion_tokens ?? u.output_tokens ?? u.outputTokens ?? 0)
-            const totalTokens = Number(u.total_tokens ?? u.totalTokens ?? (inputTokens + outputTokens))
-            usage = {
-              inputTokens: Number.isFinite(inputTokens) && inputTokens >= 0 ? inputTokens : 0,
-              outputTokens: Number.isFinite(outputTokens) && outputTokens >= 0 ? outputTokens : 0,
-              totalTokens: Number.isFinite(totalTokens) && totalTokens >= 0 ? totalTokens : 0,
-            }
-          }
-          const delta = parsed.choices?.[0]?.delta
-          const reasoningDelta = typeof delta?.reasoning_content === 'string'
-            ? delta.reasoning_content
-            : (typeof delta?.reasoning === 'string' ? delta.reasoning : '')
-          if (reasoningDelta) {
-            yield* closeText()
-            if (!startedReasoning) {
-              startedReasoning = true
-              reasoningBlockIndex = nextBlockIndex++
-              yield { type: 'block-start', index: reasoningBlockIndex, blockType: 'reasoning' }
-            }
-            fullReasoning += reasoningDelta
-            yield { type: 'reasoning-delta', index: reasoningBlockIndex, text: reasoningDelta }
-          }
-          if (delta?.content) {
-            yield* closeReasoning()
-            if (!startedText) {
-              startedText = true
-              textBlockIndex = nextBlockIndex++
-              yield { type: 'block-start', index: textBlockIndex, blockType: 'text' }
-            }
-            fullText += delta.content
-            yield { type: 'text-delta', index: textBlockIndex, text: delta.content }
-          }
-          if (Array.isArray(delta?.tool_calls) && delta.tool_calls.length > 0) {
-            yield* closeReasoning()
-            yield* closeText()
-            for (const tc of delta.tool_calls) {
-              const key = Number.isInteger(tc.index) ? tc.index : 0
-              let acc = toolCallsByIndex.get(key)
-              if (!acc) {
-                acc = {
-                  blockIndex: nextBlockIndex++,
-                  id: tc.id || `call_${randomUUID().slice(0, 8)}`,
-                  name: tc.function?.name || '',
-                  arguments: '',
-                }
-                toolCallsByIndex.set(key, acc)
-                yield { type: 'block-start', index: acc.blockIndex, blockType: 'tool-call' }
-              }
-              if (tc.id) acc.id = tc.id
-              if (tc.function?.name) acc.name = tc.function.name
-              const argsDelta = typeof tc.function?.arguments === 'string' ? tc.function.arguments : ''
-              if (argsDelta) {
-                acc.arguments += argsDelta
-                yield {
-                  type: 'tool-call-delta',
-                  index: acc.blockIndex,
-                  id: acc.id,
-                  name: acc.name,
-                  argumentsDelta: argsDelta,
-                }
-              }
-            }
-          }
+          yield* processSseLine(rawLine)
         }
       }
     } finally {
@@ -626,7 +643,10 @@ export class OpenAiCompatibleProxyLlmAdapter extends LlmAdapter {
       }
     }
     yield { type: 'usage', usage }
-    yield { type: 'finish', reason: { kind: toolCallsByIndex.size > 0 ? 'tool-calls' : 'stop' } }
+    const finishKind = toolCallsByIndex.size > 0
+      ? 'tool-calls'
+      : (upstreamFinishReason === 'length' ? 'length' : 'stop')
+    yield { type: 'finish', reason: { kind: finishKind } }
   }
 }
 
