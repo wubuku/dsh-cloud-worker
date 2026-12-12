@@ -30,7 +30,10 @@ const args = Object.fromEntries(
 
 const WAVES = Math.max(1, Number(args.waves ?? 5))
 const SLOW_MS = Math.max(200, Number(args['slow-ms'] ?? 3_000))
-const SECRET = 'stress-internal-secret'
+const SECRET = args.secret ?? 'stress-internal-secret'
+const TARGET_URL = args['target-url'] ? args['target-url'].replace(/\/+$/, '') : ''
+const UPSTREAM_HOST = args['upstream-host'] ?? '127.0.0.1'
+const UPSTREAM_BIND = TARGET_URL ? '0.0.0.0' : '127.0.0.1'
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -130,10 +133,10 @@ async function startMockUpstream() {
     res.end(JSON.stringify({ error: 'not found' }))
   })
   server.requestTimeout = 0
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  await new Promise((resolve) => server.listen(0, UPSTREAM_BIND, resolve))
   const addr = server.address()
   return {
-    baseUrl: `http://127.0.0.1:${addr.port}`,
+    baseUrl: `http://${UPSTREAM_HOST}:${addr.port}`,
     close: () => new Promise((resolve) => server.close(() => resolve())),
   }
 }
@@ -226,17 +229,21 @@ async function runWave({ workerBaseUrl, upstreamBaseUrl, concurrency, waveIdx, t
 
 async function main() {
   const upstream = await startMockUpstream()
-  const { ctx, worker, address } = await startCloudWorker({
-    port: 0,
-    host: '127.0.0.1',
-    internalSecret: SECRET,
-    maxConcurrentTurns: 18,
-    maxActiveHandles: 36,
-    llmProxyBaseUrl: `${upstream.baseUrl}/llm`,
-    vfsBaseUrl: `${upstream.baseUrl}/vfs`,
-  })
-  const workerBaseUrl = `http://127.0.0.1:${address.port}`
-  const report = { startedAt: new Date().toISOString(), scenarios: {}, pass: true }
+  let localWorker = null
+  let workerBaseUrl = TARGET_URL
+  if (!workerBaseUrl) {
+    localWorker = await startCloudWorker({
+      port: 0,
+      host: '127.0.0.1',
+      internalSecret: SECRET,
+      maxConcurrentTurns: 18,
+      maxActiveHandles: 36,
+      llmProxyBaseUrl: `${upstream.baseUrl}/llm`,
+      vfsBaseUrl: `${upstream.baseUrl}/vfs`,
+    })
+    workerBaseUrl = `http://127.0.0.1:${localWorker.address.port}`
+  }
+  const report = { startedAt: new Date().toISOString(), target: TARGET_URL || 'in-process', scenarios: {}, pass: true }
 
   try {
     const baseline = await fetchMetrics(workerBaseUrl)
@@ -412,8 +419,10 @@ async function main() {
       if (!pass) report.pass = false
     }
   } finally {
-    await worker.drainAndClose()
-    await ctx.fiber.dispose()
+    if (localWorker) {
+      await localWorker.worker.drainAndClose()
+      await localWorker.ctx.fiber.dispose()
+    }
     await upstream.close()
   }
 
