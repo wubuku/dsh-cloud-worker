@@ -98,6 +98,7 @@ export async function startCloudWorker(options = {}) {
     apply(c) {
       llmState = applyLlmAdapters(c, {
         proxyBaseUrl: options.llmProxyBaseUrl ?? process.env.LLM_PROXY_BASE_URL,
+        llmTimeoutMs: options.llmTimeoutMs ?? process.env.LLM_PROXY_TIMEOUT_MS,
         mcpToolPrefix,
         // v0.1.1：LLM 代理同时携带 Worker 共享密钥，控制面无需再信任用户委托 JWT。
         internalSecret,
@@ -115,6 +116,8 @@ export async function startCloudWorker(options = {}) {
     idleEvictMs: options.idleEvictMs ?? Number(process.env.IDLE_EVICT_MS ?? 60_000),
     gracefulShutdownMs: options.gracefulShutdownMs ?? Number(process.env.GRACEFUL_SHUTDOWN_MS ?? 25_000),
     maxBodyBytes: options.maxBodyBytes ?? Number(process.env.MAX_BODY_BYTES ?? 1_048_576),
+    maxConcurrentTurns: options.maxConcurrentTurns ?? process.env.MAX_CONCURRENT_TURNS,
+    maxActiveHandles: options.maxActiveHandles ?? process.env.MAX_ACTIVE_HANDLES,
     defaultProvider: options.defaultProvider ?? process.env.DEFAULT_LLM_PROVIDER ?? 'cloud-demo',
     defaultModel: options.defaultModel ?? process.env.DEFAULT_LLM_MODEL ?? 'cloud-scripted-v1',
     llmProxyBaseUrl: options.llmProxyBaseUrl ?? process.env.LLM_PROXY_BASE_URL ?? '',
@@ -127,6 +130,7 @@ export async function startCloudWorker(options = {}) {
     tokenRefreshTimeoutMs: options.tokenRefreshTimeoutMs,
     persistence,
     turnCredentials: llmState?.turnCredentials,
+    llmProxy: llmState?.proxy,
     fetchImpl: options.fetchImpl,
   })
   if (llmState?.proxy) {

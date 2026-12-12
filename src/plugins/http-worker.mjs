@@ -18,6 +18,7 @@
  */
 
 import http from 'node:http'
+import { monitorEventLoopDelay } from 'node:perf_hooks'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { MessageId } from '@deepseek-ai/dsh-llm'
@@ -94,13 +95,24 @@ function nonNegativeNumber(value) {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0
 }
 
+function parseNonNegativeInt(value, fallback) {
+  if (value == null || value === '') return fallback
+  const parsed = Number(value)
+  if (!Number.isFinite(parsed) || parsed < 0) return fallback
+  return Math.floor(parsed)
+}
+
 export class CloudHttpWorker {
   #handles = new Map()
   #inFlightTurns = new Set()
   #inFlightPromises = new Map()
   #activeTurns = 0
+  #rejectedOverloadTotal = 0
+  #ephemeralEvictionsTotal = 0
+  #vfsCallsTotal = 0
   #idleSinceMs = Date.now()
   #draining = false
+  #elDelay = monitorEventLoopDelay({ resolution: 20 })
   #server
 
   constructor(ctx, config) {
@@ -118,6 +130,8 @@ export class CloudHttpWorker {
     this.idleEvictMs = config.idleEvictMs ?? 60_000
     this.gracefulShutdownMs = config.gracefulShutdownMs ?? DEFAULT_GRACEFUL_SHUTDOWN_MS
     this.maxBodyBytes = config.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES
+    this.maxConcurrentTurns = parseNonNegativeInt(config.maxConcurrentTurns, 32)
+    this.maxActiveHandles = parseNonNegativeInt(config.maxActiveHandles, 64)
     this.defaultProvider = config.defaultProvider ?? 'cloud-demo'
     this.defaultModel = config.defaultModel ?? 'cloud-scripted-v1'
     this.defaultLlmProxyUrl = config.llmProxyBaseUrl ?? ''
@@ -129,6 +143,7 @@ export class CloudHttpWorker {
     this.enableVideoProposalTool = Boolean(config.enableVideoProposalTool)
     this.persistence = config.persistence
     this.turnCredentials = config.turnCredentials
+    this.llmProxy = config.llmProxy ?? null
     this.fetchImpl = config.fetchImpl ?? globalThis.fetch
     this.tokenRefreshLeadMs = safeTimingMs(config.tokenRefreshLeadMs, 60_000)
     this.minRefreshDelayMs = Math.max(1, safeTimingMs(config.minRefreshDelayMs, 1_000))
@@ -151,6 +166,11 @@ export class CloudHttpWorker {
         }
       })
     })
+    // Disable Node 22's default 300s requestTimeout so slow reasoning streams (>300s) are not cut off mid-turn.
+    this.#server.requestTimeout = 0
+    this.#server.headersTimeout = 60_000
+    this.#server.keepAliveTimeout = 65_000
+    this.#elDelay.enable()
     await new Promise((resolve) => this.#server.listen(this.port, this.host, resolve))
     return this.#server.address()
   }
@@ -187,6 +207,7 @@ export class CloudHttpWorker {
       }
     }
     await this.persistence?.flush?.().catch(() => {})
+    this.#elDelay.disable()
     if (this.#server) {
       await new Promise((resolve) => this.#server.close(() => resolve()))
     }
@@ -232,6 +253,11 @@ export class CloudHttpWorker {
     if (req.method === 'GET' && url.pathname === '/internal/v1/metrics') {
       const rss = process.memoryUsage().rss
       const heapUsed = process.memoryUsage().heapUsed
+      const rawP50 = this.#elDelay.percentile(50) / 1e6
+      const rawP99 = this.#elDelay.percentile(99) / 1e6
+      const elLagP50Ms = Number.isFinite(rawP50) && rawP50 >= 0 ? Number(rawP50.toFixed(3)) : 0
+      const elLagP99Ms = Number.isFinite(rawP99) && rawP99 >= 0 ? Number(rawP99.toFixed(3)) : 0
+      const llmProxyInflight = nonNegativeNumber(this.llmProxy?.inFlightCount ?? 0)
       const body = [
         '# HELP dsh_cloud_worker_active_turns Current in-flight turns',
         '# TYPE dsh_cloud_worker_active_turns gauge',
@@ -248,6 +274,24 @@ export class CloudHttpWorker {
         '# HELP dsh_cloud_worker_draining Whether the worker is draining (1) or accepting (0)',
         '# TYPE dsh_cloud_worker_draining gauge',
         `dsh_cloud_worker_draining ${this.#draining ? 1 : 0}`,
+        '# HELP dsh_cloud_worker_event_loop_lag_p50_ms Event loop delay p50 in milliseconds',
+        '# TYPE dsh_cloud_worker_event_loop_lag_p50_ms gauge',
+        `dsh_cloud_worker_event_loop_lag_p50_ms ${elLagP50Ms}`,
+        '# HELP dsh_cloud_worker_event_loop_lag_p99_ms Event loop delay p99 in milliseconds',
+        '# TYPE dsh_cloud_worker_event_loop_lag_p99_ms gauge',
+        `dsh_cloud_worker_event_loop_lag_p99_ms ${elLagP99Ms}`,
+        '# HELP dsh_cloud_worker_rejected_overload_total Total turns rejected due to concurrency or handle capacity limits',
+        '# TYPE dsh_cloud_worker_rejected_overload_total counter',
+        `dsh_cloud_worker_rejected_overload_total ${this.#rejectedOverloadTotal}`,
+        '# HELP dsh_cloud_worker_ephemeral_evictions_total Total ephemeral sessions evicted immediately upon turn completion',
+        '# TYPE dsh_cloud_worker_ephemeral_evictions_total counter',
+        `dsh_cloud_worker_ephemeral_evictions_total ${this.#ephemeralEvictionsTotal}`,
+        '# HELP dsh_cloud_worker_llm_proxy_inflight Current in-flight upstream LLM proxy HTTP requests',
+        '# TYPE dsh_cloud_worker_llm_proxy_inflight gauge',
+        `dsh_cloud_worker_llm_proxy_inflight ${llmProxyInflight}`,
+        '# HELP dsh_cloud_worker_vfs_calls_total Total workspace VFS tool invocations executed',
+        '# TYPE dsh_cloud_worker_vfs_calls_total counter',
+        `dsh_cloud_worker_vfs_calls_total ${this.#vfsCallsTotal}`,
         '',
       ].join('\n')
       res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' })
@@ -331,6 +375,28 @@ export class CloudHttpWorker {
       return
     }
 
+    if (payload.llmOptions !== undefined && payload.llmOptions !== null && !isPlainJsonObject(payload.llmOptions)) {
+      res.writeHead(400, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({
+        type: 'turn_error',
+        sessionId,
+        code: 'INVALID_LLM_OPTIONS',
+        message: 'llmOptions must be a plain JSON object',
+      }))
+      return
+    }
+
+    if (payload.vfsConfig !== undefined && payload.vfsConfig !== null && !isPlainJsonObject(payload.vfsConfig)) {
+      res.writeHead(400, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({
+        type: 'turn_error',
+        sessionId,
+        code: 'INVALID_VFS_CONFIG',
+        message: 'vfsConfig must be a plain JSON object',
+      }))
+      return
+    }
+
     if (this.#inFlightTurns.has(sessionId)) {
       res.writeHead(409, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({
@@ -354,8 +420,43 @@ export class CloudHttpWorker {
       return
     }
 
+    if (this.maxConcurrentTurns > 0 && this.#activeTurns >= this.maxConcurrentTurns) {
+      this.#rejectedOverloadTotal += 1
+      res.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': '1' })
+      res.end(JSON.stringify({
+        type: 'turn_error',
+        sessionId,
+        code: 'WORKER_OVERLOADED',
+        message: `Worker concurrent turn limit reached (${this.maxConcurrentTurns})`,
+        activeTurns: this.#activeTurns,
+        maxConcurrentTurns: this.maxConcurrentTurns,
+      }))
+      return
+    }
+
+    if (this.maxActiveHandles > 0 && !cached && this.#handles.size >= this.maxActiveHandles) {
+      await this.#evictOldestIdleHandle()
+      if (this.#handles.size >= this.maxActiveHandles) {
+        this.#rejectedOverloadTotal += 1
+        res.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': '1' })
+        res.end(JSON.stringify({
+          type: 'turn_error',
+          sessionId,
+          code: 'WORKER_OVERLOADED',
+          message: `Worker active handle limit reached (${this.maxActiveHandles})`,
+          activeHandles: this.#handles.size,
+          maxActiveHandles: this.maxActiveHandles,
+        }))
+        return
+      }
+    }
+
     const provider = payload.provider || this.defaultProvider
     const model = payload.model || this.defaultModel
+    const ephemeral = payload.ephemeral === true
+    const disableMcp = payload.disableMcp === true || payload.delegatedAuth?.disableMcp === true
+    const vfsConfig = isPlainJsonObject(payload.vfsConfig) ? payload.vfsConfig : null
+    const llmOptions = isPlainJsonObject(payload.llmOptions) ? payload.llmOptions : null
 
     res.writeHead(200, {
       'Content-Type': 'application/x-ndjson; charset=utf-8',
@@ -377,7 +478,7 @@ export class CloudHttpWorker {
       let wallClockTimer
       let tokenRefreshCtl
       let wallClockTimedOut = false
-      let mustEvictOnFinish = false
+      let mustEvictOnFinish = ephemeral
 
       try {
         this.persistence?.bindTurnScope?.(sessionId, {
@@ -387,18 +488,8 @@ export class CloudHttpWorker {
           preset: payload.preset,
           ownerGeneration: payload.ownerGeneration,
           requestId: payload.requestId,
+          ephemeral,
         })
-        if (payload.delegatedAuth?.llmProxyUrl || this.defaultLlmProxyUrl) {
-          this.turnCredentials?.set(sessionId, {
-            llmProxyUrl: payload.delegatedAuth?.llmProxyUrl || this.defaultLlmProxyUrl,
-            llmToken: payload.delegatedAuth?.llmToken,
-            // v0.1.2：仅配置 LLM_PROXY_BASE_URL 时也必须携带租户/用户头。
-            tenantId: payload.tenantId,
-            userId: payload.userId,
-            sessionId,
-            turnId: payload.turnId,
-          })
-        }
 
         const mcpToolPrefix = (typeof payload.delegatedAuth?.mcpToolPrefix === 'string' && payload.delegatedAuth.mcpToolPrefix.trim())
           ? payload.delegatedAuth.mcpToolPrefix.trim()
@@ -424,10 +515,28 @@ export class CloudHttpWorker {
           skillsBaseUrl: payload.delegatedAuth?.skillsBaseUrl,
           vfsBaseUrl: payload.delegatedAuth?.vfsBaseUrl,
           permissionMode: payload.permissionMode,
+          disableMcp,
+          ephemeral,
+          vfsConfig,
           mcpToolPrefix,
           enableVideoProposalTool,
           requestId: payload.requestId,
         })
+
+        entry.convergenceRef.current = false
+        if (payload.delegatedAuth?.llmProxyUrl || this.defaultLlmProxyUrl) {
+          this.turnCredentials?.set(sessionId, {
+            llmProxyUrl: payload.delegatedAuth?.llmProxyUrl || this.defaultLlmProxyUrl,
+            llmToken: payload.delegatedAuth?.llmToken,
+            // v0.1.2：仅配置 LLM_PROXY_BASE_URL 时也必须携带租户/用户头。
+            tenantId: payload.tenantId,
+            userId: payload.userId,
+            sessionId,
+            turnId: payload.turnId,
+            llmOptions,
+            convergenceRef: entry.convergenceRef,
+          })
+        }
 
         entry.abortReason = undefined
         entry.turnAuth.current = payload.delegatedAuth
@@ -444,6 +553,7 @@ export class CloudHttpWorker {
           skillsBaseUrl: payload.delegatedAuth?.skillsBaseUrl || this.skillsBaseUrl,
           vfsBaseUrl: payload.delegatedAuth?.vfsBaseUrl || this.vfsBaseUrl,
           workspaceTaskGuidance: payload.workspaceTaskGuidance,
+          vfsConfig,
         }
         entry.turnSink.current = (proposal) => {
           proposals.push(proposal)
@@ -546,7 +656,8 @@ export class CloudHttpWorker {
         const skillsReminder = formatAvailableSkillsReminder(entry.turnSkills.current)
         const workspaceReminder = formatWorkspaceReminder(
           Boolean(entry.turnScope.current.vfsBaseUrl),
-          entry.turnScope.current.workspaceTaskGuidance)
+          entry.turnScope.current.workspaceTaskGuidance,
+          vfsConfig)
         const uiStateReminder = formatUiStateReminder(uiStateCheck.normalized)
         const promptText = payload.prompt?.text ?? ''
         const combinedText = [workspaceReminder, skillsReminder, uiStateReminder, promptText]
@@ -626,9 +737,11 @@ export class CloudHttpWorker {
         if (this.#activeTurns === 0) this.#idleSinceMs = Date.now()
         this.turnCredentials?.delete(sessionId)
         if (entry) {
+          entry.convergenceRef.current = false
           entry.turnActive = false
           entry.lastActiveAt = Date.now()
           if (mustEvictOnFinish) {
+            if (ephemeral) this.#ephemeralEvictionsTotal += 1
             await this.#evictSession(sessionId).catch(() => {})
           } else {
             this.#scheduleEviction(sessionId, entry)
@@ -817,6 +930,11 @@ export class CloudHttpWorker {
     const domainKey = [...(opts.delegatedAuth?.allowedDomains ?? [])].sort().join(',')
     const mcpToolPrefix = opts.mcpToolPrefix || this.mcpToolPrefix
     const enableVideoProposalTool = Boolean(opts.enableVideoProposalTool)
+    const permissionMode = typeof opts.permissionMode === 'string' ? opts.permissionMode.trim().toLowerCase() : ''
+    const vfsBaseUrl = opts.vfsBaseUrl || this.vfsBaseUrl || ''
+    const disableMcp = Boolean(opts.disableMcp)
+    const ephemeral = Boolean(opts.ephemeral)
+    const vfsConfigKey = opts.vfsConfig ? JSON.stringify(canonicalizeJson(opts.vfsConfig)) : ''
     const existing = this.#handles.get(sessionId)
     if (existing) {
       if (
@@ -825,6 +943,11 @@ export class CloudHttpWorker {
         && existing.model === opts.model
         && existing.mcpToolPrefix === mcpToolPrefix
         && existing.enableVideoProposalTool === enableVideoProposalTool
+        && existing.permissionMode === permissionMode
+        && existing.vfsBaseUrl === vfsBaseUrl
+        && existing.disableMcp === disableMcp
+        && existing.ephemeral === ephemeral
+        && existing.vfsConfigKey === vfsConfigKey
       ) {
         return existing
       }
@@ -835,6 +958,7 @@ export class CloudHttpWorker {
         ownerUserId: opts.userId,
         preset: opts.preset,
         requestId: opts.requestId,
+        ephemeral,
       })
     }
 
@@ -842,6 +966,7 @@ export class CloudHttpWorker {
     const turnUiCommandSink = { current: undefined }
     const turnAuth = { current: opts.delegatedAuth }
     const turnBudget = { current: opts.budget }
+    const convergenceRef = { current: false }
     const turnSkills = { current: Array.isArray(opts.availableSkills) ? opts.availableSkills : [] }
     const turnScope = {
       current: {
@@ -853,24 +978,27 @@ export class CloudHttpWorker {
         requestId: opts.requestId,
         allowedDomains: Array.isArray(opts.delegatedAuth?.allowedDomains) ? opts.delegatedAuth.allowedDomains : [],
         skillsBaseUrl: opts.skillsBaseUrl || this.skillsBaseUrl,
-        vfsBaseUrl: opts.vfsBaseUrl || this.vfsBaseUrl,
+        vfsBaseUrl,
+        vfsConfig: opts.vfsConfig ?? null,
       },
     }
 
     const setup = async (agentCtx) => {
-      installAgentBudgetGuard(agentCtx, turnBudget)
-      await registerScopedMcpTools(agentCtx, {
-        turnAuthRef: turnAuth,
-        turnScopeRef: turnScope,
-        allowedDomains: opts.delegatedAuth?.allowedDomains,
-        toolPrefix: mcpToolPrefix,
-        enableVideoProposalTool,
-        persistenceBaseUrl: this.persistence?.baseUrl,
-        internalSecret: this.internalSecret,
-        fetchImpl: this.fetchImpl,
-        onProposal: (proposal) => turnSink.current?.(proposal),
-        onUiCommand: (evt) => turnUiCommandSink.current?.(evt),
-      })
+      installAgentBudgetGuard(agentCtx, turnBudget, convergenceRef, sessionId)
+      if (!disableMcp) {
+        await registerScopedMcpTools(agentCtx, {
+          turnAuthRef: turnAuth,
+          turnScopeRef: turnScope,
+          allowedDomains: opts.delegatedAuth?.allowedDomains,
+          toolPrefix: mcpToolPrefix,
+          enableVideoProposalTool,
+          persistenceBaseUrl: this.persistence?.baseUrl,
+          internalSecret: this.internalSecret,
+          fetchImpl: this.fetchImpl,
+          onProposal: (proposal) => turnSink.current?.(proposal),
+          onUiCommand: (evt) => turnUiCommandSink.current?.(evt),
+        })
+      }
       registerReadOnlySkillTools(agentCtx, {
         sessionId,
         turnScopeRef: turnScope,
@@ -883,10 +1011,13 @@ export class CloudHttpWorker {
         sessionId,
         turnScopeRef: turnScope,
         turnAuthRef: turnAuth,
+        turnBudgetRef: turnBudget,
         permissionMode: opts.permissionMode,
+        vfsConfig: opts.vfsConfig,
         vfsEnabled: Boolean(turnScope.current.vfsBaseUrl),
         internalSecret: this.internalSecret,
         fetchImpl: this.fetchImpl,
+        onVfsCall: () => { this.#vfsCallsTotal += 1 },
       })
     }
 
@@ -917,6 +1048,11 @@ export class CloudHttpWorker {
       model: opts.model,
       mcpToolPrefix,
       enableVideoProposalTool,
+      permissionMode,
+      vfsBaseUrl,
+      disableMcp,
+      ephemeral,
+      vfsConfigKey,
       lastActiveAt: Date.now(),
       evictTimer: undefined,
       turnActive: false,
@@ -925,11 +1061,27 @@ export class CloudHttpWorker {
       turnUiCommandSink,
       turnAuth,
       turnBudget,
+      convergenceRef,
       turnSkills,
       turnScope,
     }
     this.#handles.set(sessionId, entry)
     return entry
+  }
+
+  async #evictOldestIdleHandle() {
+    let oldestSessionId = null
+    let oldestAt = Infinity
+    for (const [sid, entry] of this.#handles.entries()) {
+      if (entry.turnActive || this.#inFlightTurns.has(sid)) continue
+      if (entry.lastActiveAt < oldestAt) {
+        oldestAt = entry.lastActiveAt
+        oldestSessionId = sid
+      }
+    }
+    if (oldestSessionId) {
+      await this.#evictSession(oldestSessionId).catch(() => {})
+    }
   }
 
   #scheduleEviction(sessionId, entry) {

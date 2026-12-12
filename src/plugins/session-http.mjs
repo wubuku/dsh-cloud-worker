@@ -233,6 +233,65 @@ class HttpSessionHandle {
   }
 }
 
+class EphemeralMemorySessionHandle {
+  _closed = false
+  _events = []
+  _cursor = 0
+
+  constructor(storage, id, header, inheritedEventCount = 0) {
+    this.storage = storage
+    this.id = id
+    this.header = header
+    this.access = 'write'
+    this.inheritedEventCount = SessionLogOffset(inheritedEventCount)
+    this.generation = 1
+  }
+
+  async read(offset = 0, length = Number.MAX_SAFE_INTEGER, options) {
+    if (this._closed) throw new SessionHandleClosedError(this.id, 'read')
+    options?.signal?.throwIfAborted()
+    const start = Math.max(0, offset)
+    const end = Math.min(this._events.length, start + Math.max(0, length))
+    return { eventState: 'detached', events: this._events.slice(start, end) }
+  }
+
+  async append(events, options) {
+    if (this._closed) throw new SessionHandleClosedError(this.id, 'append')
+    options?.signal?.throwIfAborted()
+    const batch = materializeAppendBatch(events)
+    if (batch.length === 0) return
+    assertContiguous(this.id, batch, this._cursor)
+    this._events.push(...batch)
+    this._cursor += batch.length
+  }
+
+  async flush(options) {
+    if (this._closed) throw new SessionHandleClosedError(this.id, 'flush')
+    options?.signal?.throwIfAborted()
+  }
+
+  enqueueLive(event) {
+    if (this._closed) return
+    this._events.push(structuredClone(event))
+    this._cursor = Math.max(this._cursor, this._events.length)
+  }
+
+  async drainLive() {
+    // Ephemeral in-memory sessions require no remote flush.
+  }
+
+  async close() {
+    if (this._closed) return
+    this._closed = true
+    this._events.length = 0
+    this.storage.releaseHandle(this)
+  }
+
+  [Symbol.asyncDispose]() {
+    return this.close()
+  }
+}
+
 export class HttpSessionPersistence extends SessionPersistence {
   _writers = new Map()
   _openHandles = new Set()
@@ -286,6 +345,16 @@ export class HttpSessionPersistence extends SessionPersistence {
       throw new SessionAlreadyExistsError(snapshot.id)
     }
     const scope = this._requireScope(snapshot.id)
+    if (scope.ephemeral === true) {
+      const handle = new EphemeralMemorySessionHandle(
+        this,
+        snapshot.id,
+        snapshot,
+        options?.inheritedEventCount ?? 0,
+      )
+      this._adopt(handle)
+      return handle
+    }
     const res = await this._request('POST', '/sessions', scope.tenantId, {
       sessionId: snapshot.id,
       projectId: scope.projectId,
@@ -319,6 +388,9 @@ export class HttpSessionPersistence extends SessionPersistence {
       throw new SessionAlreadyOwnedError(id)
     }
     const scope = this._requireScope(id)
+    if (scope.ephemeral === true) {
+      throw new SessionPersistenceNotFoundError(id)
+    }
     const res = await this._request('POST', `/sessions/${encodeURIComponent(id)}/open`, scope.tenantId, {
       access,
       workerId: this.workerId,
@@ -359,6 +431,7 @@ export class HttpSessionPersistence extends SessionPersistence {
   async stat(id, options) {
     options?.signal?.throwIfAborted()
     const scope = this._requireScope(id)
+    if (scope.ephemeral === true) return undefined
     const res = await this._request('GET', `/sessions/${encodeURIComponent(id)}`, scope.tenantId, undefined, options?.signal, scope.requestId)
     if (res.status === 404) return undefined
     if (!res.ok) throw new Error(`persistence stat failed (${res.status}): ${await res.text()}`)

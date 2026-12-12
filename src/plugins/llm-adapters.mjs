@@ -14,6 +14,9 @@
 
 import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
 import { randomUUID } from 'node:crypto'
+import http from 'node:http'
+import https from 'node:https'
+import { Readable } from 'node:stream'
 
 async function sleepAbortable(ms, signal) {
   if (ms <= 0) return
@@ -415,14 +418,73 @@ export class ScriptedDemoLlmAdapter extends LlmAdapter {
   }
 }
 
+/**
+ * Node native http/https streaming fetch wrapper with explicit long-stream timeout
+ * (default 600s) so slow reasoning models (>300s TTFT or body gap) are never
+ * prematurely terminated by Node 22 undici's hardcoded 300s headersTimeout/bodyTimeout.
+ */
+export function nativeLongStreamFetch(urlStr, init = {}, timeoutMs = 600_000) {
+  return new Promise((resolve, reject) => {
+    const url = new URL(urlStr)
+    const transport = url.protocol === 'https:' ? https : http
+    const signal = init.signal
+    if (signal?.aborted) {
+      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+      return
+    }
+    const req = transport.request(url, {
+      method: init.method || 'POST',
+      headers: init.headers || {},
+      timeout: timeoutMs,
+    }, (res) => {
+      const webStream = Readable.toWeb(res)
+      const headers = new Headers()
+      for (const [k, v] of Object.entries(res.headers)) {
+        if (Array.isArray(v)) headers.set(k, v.join(', '))
+        else if (v !== undefined) headers.set(k, String(v))
+      }
+      const response = new Response(webStream, {
+        status: res.statusCode ?? 500,
+        statusText: res.statusMessage ?? '',
+        headers,
+      })
+      if (signal) {
+        const onAbort = () => {
+          res.destroy(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+          req.destroy()
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+        res.once('close', () => signal.removeEventListener('abort', onAbort))
+      }
+      resolve(response)
+    })
+    req.on('timeout', () => {
+      req.destroy(new Error(`LLM proxy request timed out after ${timeoutMs}ms`))
+    })
+    req.on('error', reject)
+    if (signal) {
+      const onAbort = () => {
+        req.destroy(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      req.once('close', () => signal.removeEventListener('abort', onAbort))
+    }
+    if (init.body != null) req.write(init.body)
+    req.end()
+  })
+}
+
 export class OpenAiCompatibleProxyLlmAdapter extends LlmAdapter {
   constructor(config) {
     super()
     this.defaultBaseUrl = config.proxyBaseUrl || ''
-    this.fetchImpl = config.fetchImpl ?? globalThis.fetch
+    this.customFetchImpl = config.fetchImpl ?? null
+    const parsedTimeout = Number(config.llmTimeoutMs ?? process.env.LLM_PROXY_TIMEOUT_MS ?? 600_000)
+    this.llmTimeoutMs = Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : 600_000
     this.turnCredentials = config.turnCredentials
     this.internalSecret = config.internalSecret ?? process.env.WORKER_INTERNAL_SECRET ?? ''
     this.onUnauthorized = config.onUnauthorized
+    this.inFlightCount = 0
   }
 
   providerInfo(provider) {
@@ -450,13 +512,47 @@ export class OpenAiCompatibleProxyLlmAdapter extends LlmAdapter {
       throw new LlmError('cloud-proxy requires llmProxyUrl in turn delegatedAuth or LLM_PROXY_BASE_URL', 'INVALID_CREDENTIAL')
     }
 
+    const llmOptions = creds?.llmOptions && typeof creds.llmOptions === 'object' ? creds.llmOptions : null
+    const isConverging = creds?.convergenceRef?.current === true
     const openAiMessages = toOpenAiMessages(options.messages ?? [])
+    if (typeof llmOptions?.systemPrompt === 'string' && llmOptions.systemPrompt.trim().length > 0) {
+      const customSys = llmOptions.systemPrompt.trim()
+      if (openAiMessages.length > 0 && openAiMessages[0].role === 'system') {
+        openAiMessages[0] = {
+          role: 'system',
+          content: openAiMessages[0].content ? `${customSys}\n\n${openAiMessages[0].content}` : customSys,
+        }
+      } else {
+        openAiMessages.unshift({ role: 'system', content: customSys })
+      }
+    }
+
+    const includeTools = !isConverging && Array.isArray(options.tools) && options.tools.length > 0
+    const effectiveMaxTokens = (Number.isInteger(llmOptions?.maxTokens) && llmOptions.maxTokens > 0)
+      ? llmOptions.maxTokens
+      : options.maxTokens
+    const shouldAttachResponseFormat = llmOptions?.responseFormat != null
+      && (!includeTools || llmOptions.applyResponseFormatWithTools === true)
+
     const body = {
       model: options.model,
       messages: openAiMessages,
       stream: true,
-      ...(options.maxTokens ? { max_tokens: options.maxTokens } : {}),
-      ...(options.tools?.length
+      ...(effectiveMaxTokens ? { max_tokens: effectiveMaxTokens } : {}),
+      ...(typeof llmOptions?.temperature === 'number' && Number.isFinite(llmOptions.temperature)
+        ? { temperature: llmOptions.temperature }
+        : {}),
+      ...(typeof llmOptions?.topP === 'number' && Number.isFinite(llmOptions.topP)
+        ? { top_p: llmOptions.topP }
+        : {}),
+      ...(typeof llmOptions?.reasoningEffort === 'string' && llmOptions.reasoningEffort.trim()
+        ? { reasoning_effort: llmOptions.reasoningEffort.trim() }
+        : {}),
+      ...(llmOptions?.thinkingControl && typeof llmOptions.thinkingControl === 'object'
+        ? { thinking_control: llmOptions.thinkingControl }
+        : {}),
+      ...(shouldAttachResponseFormat ? { response_format: llmOptions.responseFormat } : {}),
+      ...(includeTools
         ? {
             tools: options.tools.map((t) => ({
               type: 'function',
@@ -466,7 +562,10 @@ export class OpenAiCompatibleProxyLlmAdapter extends LlmAdapter {
         : {}),
     }
 
-    const send = () => this.fetchImpl(`${baseUrl}/v1/chat/completions`, {
+    const transportFetch = this.customFetchImpl
+      ?? ((url, init) => nativeLongStreamFetch(url, init, this.llmTimeoutMs))
+
+    const send = () => transportFetch(`${baseUrl}/v1/chat/completions`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -482,18 +581,25 @@ export class OpenAiCompatibleProxyLlmAdapter extends LlmAdapter {
       signal: options.signal,
     })
 
-    let res = await send()
-    if (res.status === 401 && typeof this.onUnauthorized === 'function') {
-      const refreshed = await this.onUnauthorized(options.sessionId)
-      if (refreshed === true) {
-        creds = this.turnCredentials.get(options.sessionId)
-        res = await send()
+    this.inFlightCount += 1
+    let res
+    try {
+      res = await send()
+      if (res.status === 401 && typeof this.onUnauthorized === 'function') {
+        const refreshed = await this.onUnauthorized(options.sessionId)
+        if (refreshed === true) {
+          creds = this.turnCredentials.get(options.sessionId)
+          res = await send()
+        }
       }
-    }
 
-    if (!res.ok) {
-      const errBody = await res.text().catch(() => '')
-      throw new LlmError(`LLM proxy returned HTTP ${res.status}: ${errBody.slice(0, 200)}`, 'PROVIDER_ERROR', { status: res.status })
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => '')
+        throw new LlmError(`LLM proxy returned HTTP ${res.status}: ${errBody.slice(0, 200)}`, 'PROVIDER_ERROR', { status: res.status })
+      }
+    } catch (err) {
+      this.inFlightCount = Math.max(0, this.inFlightCount - 1)
+      throw err
     }
 
     let fullReasoning = ''
@@ -627,6 +733,7 @@ export class OpenAiCompatibleProxyLlmAdapter extends LlmAdapter {
         }
       }
     } finally {
+      this.inFlightCount = Math.max(0, this.inFlightCount - 1)
       if (!streamCompleted) {
         await reader.cancel(options.signal?.reason).catch(() => {})
       }
@@ -796,6 +903,7 @@ export function apply(ctx, config = {}) {
   const proxy = new OpenAiCompatibleProxyLlmAdapter({
     proxyBaseUrl: config.proxyBaseUrl || process.env.LLM_PROXY_BASE_URL || '',
     fetchImpl: config.fetchImpl,
+    llmTimeoutMs: config.llmTimeoutMs,
     turnCredentials,
     internalSecret: config.internalSecret ?? process.env.WORKER_INTERNAL_SECRET ?? '',
     onUnauthorized: config.onUnauthorized,

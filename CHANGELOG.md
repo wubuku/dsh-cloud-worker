@@ -5,6 +5,12 @@
 ## [Unreleased]
 
 ### Added
+- **高并发批量执行、只读推理与协议加固（W1–W5）**：
+  - **并发控制与瞬态会话（W1）**：新增 `MAX_CONCURRENT_TURNS`（默认 `32`）与 `MAX_ACTIVE_HANDLES`（默认 `64`，满载先淘汰最老空闲句柄，再返回 `503 WORKER_OVERLOADED` + `Retry-After: 1`）；支持 Turn 级 `ephemeral: true`（纯内存会话、零持久化 HTTP 与零租约心跳，Turn 结束即释放）；关闭 Node 22 HTTP Server 默认 300s `requestTimeout` 并为 `cloud-proxy` 引入原生 `http`/`https` 长流封装（默认 `LLM_PROXY_TIMEOUT_MS=600000`），避免慢推理模型（>300s）被 `undici` 默认超时中断。
+  - **可组合工具面与只读 VFS 增强（W2）**：支持 Turn 级 `disableMcp: true` 跳过 MCP 工具发现与注册；新增 `permissionMode: 'strict_read_only'` / `vfsConfig.strictReadOnly: true`（严格暴露 5 个只读 VFS 工具），支持 `vfsConfig.readableRoots`（安全白名单含 `/workspace`、`/session`、`/context`、`/skills`、`/skills/platform`、`/fork`）与 `vfsConfig.reminderMode`（`standard` / `readonly_reasoning` / `none`）。
+  - **LLM 参数透传（W3）**：`POST /internal/v1/turns` 新增可选 `llmOptions`（`systemPrompt`、`temperature`、`topP`、`maxTokens`、`reasoningEffort`、`thinkingControl`、`responseFormat`、`applyResponseFormatWithTools`），由 `cloud-proxy` 透传至上游 OpenAI 兼容网关；非法结构返回 `400 INVALID_LLM_OPTIONS`。
+  - **工具结果字符预算与无工具收口（W4）**：`budget` 新增 `maxToolResultChars`、`maxTotalToolResultChars` 与 `finalConvergenceOnBudgetExhausted: true`；单次工具输出超限截断，步数或总字符耗尽时在最终步剥离 `tools` 并附带 `response_format` 强制收敛输出。
+  - **句柄缓存键修复与并发可观测性（W5）**：`#ensureHandle` 缓存键纳入 `permissionMode`、`vfsBaseUrl`、`disableMcp`、`ephemeral`、`vfsConfig`；`/internal/v1/metrics` 新增 `event_loop_lag_p50_ms`、`event_loop_lag_p99_ms`、`rejected_overload_total`、`ephemeral_evictions_total`、`llm_proxy_inflight` 与 `vfs_calls_total` 指标；提供 `scripts/stress-concurrent-turns.mjs` 并发与慢流压测脚本。
 - **Generative UI 侧带协议与回合级 UI 上下文**（`9df2f8d`、`6a7b3b4`）：
   - 支持 MCP `_meta.dshPresentation`（兼容 `_meta.presentation`）剥离后通过 DSH 原生 `output.presentationMeta` 持久化到 `tool/result` 事件 `data.meta`，实时流与冷恢复回放一致（≤ 16 KiB，拦截 > 2 KiB 内联 base64 data URI）。
   - 支持通用 `_meta.dshControl`（`uiCommands`、`proposal`、`concludeTurn: true`，严格受 `isError !== true` fail-closed 守卫），新增 `ui_command` NDJSON 帧。

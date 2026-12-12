@@ -7,38 +7,79 @@
  * bridge. It never accepts shell commands.
  */
 
-const READABLE_ROOTS = ['/workspace', '/session', '/context', '/skills/platform']
+import { truncateToolText } from './budget-guard.mjs'
+
+const DEFAULT_READABLE_ROOTS = ['/workspace', '/session', '/context', '/skills/platform']
+const ALLOWED_READABLE_ROOTS = ['/workspace', '/session', '/context', '/skills', '/skills/platform', '/fork']
 const WRITABLE_ROOTS = ['/workspace', '/session']
+const STRICT_READ_ONLY_OPS = ['ls', 'stat', 'read', 'glob', 'grep']
 const READ_ONLY_OPS = new Set(['ls', 'stat', 'read', 'glob', 'grep', 'savepoint', 'undo-preview'])
 
 function underRoot(path, root) {
   return path === root || path.startsWith(root + '/')
 }
 
-export function isSafeVfsPath(path, operation = 'read') {
+/**
+ * Resolve optional Turn-level `vfsConfig.readableRoots` against the fail-closed
+ * safe allowlist. Unknown or malformed roots are ignored (or rejected when all
+ * requested roots are invalid -> falls back to default).
+ */
+export function resolveReadableRoots(requestedRoots) {
+  if (!Array.isArray(requestedRoots) || requestedRoots.length === 0) {
+    return DEFAULT_READABLE_ROOTS
+  }
+  const filtered = []
+  for (const raw of requestedRoots) {
+    if (typeof raw !== 'string') continue
+    const normalized = raw.trim().replace(/\/+$/, '')
+    if (ALLOWED_READABLE_ROOTS.includes(normalized) && !filtered.includes(normalized)) {
+      filtered.push(normalized)
+    }
+  }
+  return filtered.length > 0 ? filtered : DEFAULT_READABLE_ROOTS
+}
+
+export function isSafeVfsPath(path, operation = 'read', readableRoots = DEFAULT_READABLE_ROOTS) {
   if (typeof path !== 'string' || path.length === 0 || path.length > 512) return false
   if (path.includes('\\') || path.includes('\0')) return false
   if (path.split('/').some((segment) => segment === '..' || segment === '.')) return false
-  const roots = READ_ONLY_OPS.has(operation) ? READABLE_ROOTS : WRITABLE_ROOTS
+  const roots = READ_ONLY_OPS.has(operation) ? readableRoots : WRITABLE_ROOTS
   return roots.some((root) => underRoot(path, root))
 }
 
-export function isSafeVfsGlobPattern(pattern) {
+export function isSafeVfsGlobPattern(pattern, readableRoots = DEFAULT_READABLE_ROOTS) {
   if (typeof pattern !== 'string' || pattern.length === 0 || pattern.length > 512) return false
   if (!pattern.startsWith('/') || pattern.includes('\\') || pattern.includes('\0')) return false
   if (pattern.split('/').some((segment) => segment === '..' || segment === '.')) return false
   return pattern === '/**' || pattern.startsWith('/**/')
-    || READABLE_ROOTS.some((root) => underRoot(pattern, root))
+    || readableRoots.some((root) => underRoot(pattern, root))
 }
 
-export function readOnlyVfsOps(permissionMode) {
+export function readOnlyVfsOps(permissionMode, vfsConfig = null) {
+  const mode = String(permissionMode ?? '').toLowerCase()
+  if (mode === 'strict_read_only' || vfsConfig?.strictReadOnly === true) {
+    return [...STRICT_READ_ONLY_OPS]
+  }
   const all = [...READ_ONLY_OPS]
-  if (String(permissionMode).toLowerCase() === 'read_only') return all
+  if (mode === 'read_only') return all
   return [...all, 'write', 'edit', 'mkdir', 'mv', 'delete', 'undo-apply']
 }
 
-export function formatWorkspaceReminder(vfsEnabled, guidance = null) {
+export function formatWorkspaceReminder(vfsEnabled, guidance = null, vfsConfig = null) {
   if (!vfsEnabled) return ''
+  const reminderMode = String(vfsConfig?.reminderMode ?? 'standard').toLowerCase()
+  if (reminderMode === 'none') return ''
+  if (reminderMode === 'readonly_reasoning') {
+    const roots = resolveReadableRoots(vfsConfig?.readableRoots ?? vfsConfig?.allowedRoots)
+    return [
+      '<virtual_workspace>',
+      `Read-only virtual workspace roots available: ${roots.join(', ')}.`,
+      'Use `vfs_ls`, `vfs_stat`, `vfs_read`, `vfs_glob`, and `vfs_grep` to inspect files on demand.',
+      'Search with `vfs_grep(query, contextLines=2)` (like grep -C) to get surrounding lines in one call instead of a follow-up `vfs_read`; omit `contextLines` for single-line matches.',
+      'Before reading a large file, call `vfs_stat` for `totalLines`, then `vfs_read(startLine, endLine)` a narrow slice; when a table of contents is present, check `/session/script-toc.md` first.',
+      '</virtual_workspace>',
+    ].join('\n')
+  }
   const planPaths = Array.isArray(guidance?.planPaths) && guidance.planPaths.length > 0
     ? guidance.planPaths
     : ['/session/plan.md', '/session/progress.md']
@@ -61,14 +102,18 @@ export function registerWorkspaceVfsTools(agentCtx, options) {
     sessionId,
     turnScopeRef,
     turnAuthRef,
+    turnBudgetRef,
     permissionMode,
+    vfsConfig = null,
     vfsEnabled = true,
     internalSecret,
     fetchImpl = globalThis.fetch,
+    onVfsCall,
   } = options
   if (!vfsEnabled) return () => {}
 
-  const allowedOps = new Set(readOnlyVfsOps(permissionMode))
+  const allowedOps = new Set(readOnlyVfsOps(permissionMode, vfsConfig))
+  const readableRoots = resolveReadableRoots(vfsConfig?.readableRoots ?? vfsConfig?.allowedRoots)
   const baseUrl = () => {
     const url = String(turnScopeRef?.current?.vfsBaseUrl ?? '').replace(/\/+$/, '')
     if (!url) throw new Error('Control-plane vfsBaseUrl is not configured (fail-closed)')
@@ -84,22 +129,25 @@ export function registerWorkspaceVfsTools(agentCtx, options) {
       output: {
         schema: { type: 'object' },
         render(_args, value) {
-          return [{ type: 'text', text: `<vfs_result op="${operation}">\n${JSON.stringify(value)}\n</vfs_result>` }]
+          const maxChars = turnBudgetRef?.current?.maxToolResultChars
+          const body = truncateToolText(JSON.stringify(value), maxChars)
+          return [{ type: 'text', text: `<vfs_result op="${operation}">\n${body}\n</vfs_result>` }]
         },
       },
       isConcurrencySafe() { return operation === 'ls' || operation === 'stat' || operation === 'read' || operation === 'glob' || operation === 'grep' || operation === 'undo-preview' },
       async execute(args, exec) {
         for (const key of pathArgs) {
-          if (!isSafeVfsPath(args[key], operation)) {
+          if (!isSafeVfsPath(args[key], operation, readableRoots)) {
             throw new Error(`Invalid VFS path for ${key} (fail-closed)`)
           }
         }
-        if (operation === 'grep' && args.path != null && !isSafeVfsPath(args.path, operation)) {
+        if (operation === 'grep' && args.path != null && !isSafeVfsPath(args.path, operation, readableRoots)) {
           throw new Error('Invalid VFS path for path (fail-closed)')
         }
-        if (operation === 'glob' && !isSafeVfsGlobPattern(args.pattern)) {
+        if (operation === 'glob' && !isSafeVfsGlobPattern(args.pattern, readableRoots)) {
           throw new Error('Invalid VFS glob pattern (fail-closed)')
         }
+        onVfsCall?.(operation)
         const scope = turnScopeRef?.current
         const send = () => fetchImpl(
           `${baseUrl()}/sessions/${encodeURIComponent(sessionId)}/vfs/${operation}`,
@@ -131,7 +179,7 @@ export function registerWorkspaceVfsTools(agentCtx, options) {
   }
 
   const disposers = [
-    register('vfs_ls', 'List one authorized directory in /workspace, /session, /context, or /skills/platform.', {
+    register('vfs_ls', 'List one authorized directory in the virtual workspace.', {
       type: 'object', required: ['path'], properties: { path: { type: 'string' }, limit: { type: 'integer' } },
     }, 'ls', ['path']),
     register('vfs_stat', 'Read metadata for one authorized VFS file or directory.', {
