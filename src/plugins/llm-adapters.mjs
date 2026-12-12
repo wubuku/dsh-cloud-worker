@@ -514,13 +514,15 @@ export class OpenAiCompatibleProxyLlmAdapter extends LlmAdapter {
 
     const llmOptions = creds?.llmOptions && typeof creds.llmOptions === 'object' ? creds.llmOptions : null
     const isConverging = creds?.convergenceRef?.current === true
-    const openAiMessages = toOpenAiMessages(options.messages ?? [])
+    let openAiMessages = toOpenAiMessages(options.messages ?? [])
     if (typeof llmOptions?.systemPrompt === 'string' && llmOptions.systemPrompt.trim().length > 0) {
       const customSys = llmOptions.systemPrompt.trim()
       if (openAiMessages.length > 0 && openAiMessages[0].role === 'system') {
         openAiMessages[0] = {
           role: 'system',
-          content: openAiMessages[0].content ? `${customSys}\n\n${openAiMessages[0].content}` : customSys,
+          content: llmOptions.replaceSystemPrompt === true || !openAiMessages[0].content
+            ? customSys
+            : `${customSys}\n\n${openAiMessages[0].content}`,
         }
       } else {
         openAiMessages.unshift({ role: 'system', content: customSys })
@@ -528,6 +530,9 @@ export class OpenAiCompatibleProxyLlmAdapter extends LlmAdapter {
     }
 
     const includeTools = !isConverging && Array.isArray(options.tools) && options.tools.length > 0
+    if (!includeTools) {
+      openAiMessages = flattenToolHistoryForNoTools(openAiMessages)
+    }
     const effectiveMaxTokens = (Number.isInteger(llmOptions?.maxTokens) && llmOptions.maxTokens > 0)
       ? llmOptions.maxTokens
       : options.maxTokens
@@ -892,6 +897,61 @@ export function toOpenAiMessages(messages) {
   }
 
   flushUnclosedGroup()
+  return out
+}
+
+/**
+ * Flatten `assistant.tool_calls` and `role: 'tool'` messages into plain
+ * `<VFS_LOOKUP_NOTES>` user messages whenever `tools` is omitted from the
+ * outbound request (for example on the final tool-free convergence step).
+ *
+ * OpenAI-compatible gateways and Spring AI reject requests that include
+ * structured tool-call history without a matching `tools` specification.
+ */
+export function flattenToolHistoryForNoTools(openAiMessages) {
+  const out = []
+  const callNameById = new Map()
+  let pendingNotes = []
+
+  const flushNotes = () => {
+    if (pendingNotes.length === 0) return
+    out.push({
+      role: 'user',
+      content: `<VFS_LOOKUP_NOTES>\n${pendingNotes.join('\n\n')}\n</VFS_LOOKUP_NOTES>`,
+    })
+    pendingNotes = []
+  }
+
+  for (const msg of openAiMessages ?? []) {
+    if (!msg) continue
+    if (msg.role === 'assistant' && Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+      for (const tc of msg.tool_calls) {
+        const id = String(tc?.id ?? '').trim()
+        const fnName = String(tc?.function?.name ?? '').trim()
+        if (id && fnName) callNameById.set(id, fnName)
+      }
+      if (typeof msg.content === 'string' && msg.content.trim().length > 0) {
+        flushNotes()
+        out.push({ role: 'assistant', content: msg.content })
+      }
+      continue
+    }
+
+    if (msg.role === 'tool') {
+      const callId = String(msg.tool_call_id ?? '').trim()
+      const name = (typeof msg.name === 'string' && msg.name.trim())
+        || (callId ? callNameById.get(callId) : '')
+        || 'tool'
+      const body = typeof msg.content === 'string' ? msg.content : String(msg.content ?? '')
+      pendingNotes.push(`[${name}]\n${body}`)
+      continue
+    }
+
+    flushNotes()
+    out.push(msg)
+  }
+
+  flushNotes()
   return out
 }
 

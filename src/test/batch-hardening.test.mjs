@@ -356,6 +356,7 @@ test('W2 + W3 + W4: strict_read_only VFS, custom roots (/fork), llmOptions, trun
         },
         llmOptions: {
           systemPrompt: 'Custom batch system instruction.',
+          replaceSystemPrompt: true,
           temperature: 0.2,
           topP: 0.9,
           maxTokens: 4096,
@@ -381,11 +382,12 @@ test('W2 + W3 + W4: strict_read_only VFS, custom roots (/fork), llmOptions, trun
 
     assert.equal(gw.llmRequests.length, 2, 'should execute 1 tool step + 1 final convergence step')
 
-    // Step 1 assertions: strict 5 VFS tools only, custom system prompt & llmOptions forwarded, no response_format during tool step
+    // Step 1 assertions: strict 5 VFS tools only, custom system prompt replaces default cleanly, no response_format during tool step
     const step1 = gw.llmRequests[0].body
     const step1Tools = (step1.tools ?? []).map((t) => t.function.name).sort()
     assert.deepEqual(step1Tools, ['vfs_glob', 'vfs_grep', 'vfs_ls', 'vfs_read', 'vfs_stat'])
-    assert.ok(step1.messages[0].role === 'system' && step1.messages[0].content.includes('Custom batch system instruction.'))
+    assert.equal(step1.messages[0].role, 'system')
+    assert.equal(step1.messages[0].content, 'Custom batch system instruction.')
     assert.equal(step1.temperature, 0.2)
     assert.equal(step1.top_p, 0.9)
     assert.equal(step1.max_tokens, 4096)
@@ -397,12 +399,27 @@ test('W2 + W3 + W4: strict_read_only VFS, custom roots (/fork), llmOptions, trun
     assert.equal(gw.vfsRequests.length, 1)
     assert.equal(gw.vfsRequests[0].body.path, '/fork/chapter-01.md')
 
-    // Step 2 assertions (final convergence): tools stripped, response_format attached, reminder injected
+    // Step 2 assertions (final convergence): tools stripped, tool history flattened, response_format attached, reminder injected
     const step2 = gw.llmRequests[1].body
     assert.equal('tools' in step2, false, 'final convergence step must strip tools')
     assert.deepEqual(step2.response_format, { type: 'json_object' })
-    const toolMsg = step2.messages.find((m) => m.role === 'tool')
-    assert.ok(toolMsg && toolMsg.content.length <= 120 && toolMsg.content.includes('truncated'), JSON.stringify(toolMsg))
+    assert.equal(
+      step2.messages.some((m) => m.role === 'tool'),
+      false,
+      'final convergence step must not carry raw role=tool messages without tools',
+    )
+    assert.equal(
+      step2.messages.some((m) => Array.isArray(m.tool_calls) && m.tool_calls.length > 0),
+      false,
+      'final convergence step must not carry assistant.tool_calls without tools',
+    )
+    const notesMsg = step2.messages.find(
+      (m) => m.role === 'user' && typeof m.content === 'string' && m.content.includes('<VFS_LOOKUP_NOTES>'),
+    )
+    assert.ok(
+      notesMsg && notesMsg.content.includes('[vfs_read]') && notesMsg.content.includes('truncated'),
+      JSON.stringify(step2.messages),
+    )
     const lastUser = [...step2.messages].reverse().find((m) => m.role === 'user')
     assert.ok(lastUser && lastUser.content.includes('<FINAL_ANSWER_REMINDER>'), JSON.stringify(lastUser))
 
