@@ -347,6 +347,7 @@ test('W2 + W3 + W4: strict_read_only VFS, custom roots (/fork), llmOptions, trun
         model: 'reasoning-v1',
         ephemeral: true,
         disableMcp: true,
+        disableSkills: true,
         permissionMode: 'strict_read_only',
         vfsConfig: {
           strictReadOnly: true,
@@ -461,6 +462,7 @@ test('W5: #ensureHandle invalidates cache when permissionMode or disableMcp chan
         model: 'test-model',
         permissionMode: 'strict_read_only',
         disableMcp: true,
+        disableSkills: true,
         delegatedAuth: {
           vfsBaseUrl: 'http://mock.local/vfs',
         },

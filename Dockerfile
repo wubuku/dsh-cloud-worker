@@ -41,7 +41,10 @@ ENV NODE_ENV=production \
     NODE_OPTIONS="--max-old-space-size=384" \
     IDLE_EVICT_MS="60000" \
     LEASE_RENEW_INTERVAL_MS="3000" \
-    GRACEFUL_SHUTDOWN_MS="25000"
+    GRACEFUL_SHUTDOWN_MS="25000" \
+    MAX_CONCURRENT_TURNS="32" \
+    MAX_ACTIVE_HANDLES="64" \
+    LLM_PROXY_TIMEOUT_MS="600000"
 
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
   CMD node -e "fetch('http://localhost:' + (process.env.WORKER_PORT || 3100) + '/internal/v1/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"

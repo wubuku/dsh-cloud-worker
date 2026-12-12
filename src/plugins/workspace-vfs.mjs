@@ -129,9 +129,14 @@ export function registerWorkspaceVfsTools(agentCtx, options) {
       output: {
         schema: { type: 'object' },
         render(_args, value) {
+          const prefix = `<vfs_result op="${operation}">\n`
+          const suffix = '\n</vfs_result>'
           const maxChars = turnBudgetRef?.current?.maxToolResultChars
-          const body = truncateToolText(JSON.stringify(value), maxChars)
-          return [{ type: 'text', text: `<vfs_result op="${operation}">\n${body}\n</vfs_result>` }]
+          const rawBody = JSON.stringify(value)
+          const body = (Number.isInteger(maxChars) && maxChars > 0)
+            ? truncateToolText(rawBody, Math.max(32, maxChars - prefix.length - suffix.length))
+            : rawBody
+          return [{ type: 'text', text: `${prefix}${body}${suffix}` }]
         },
       },
       isConcurrencySafe() { return operation === 'ls' || operation === 'stat' || operation === 'read' || operation === 'glob' || operation === 'grep' || operation === 'undo-preview' },

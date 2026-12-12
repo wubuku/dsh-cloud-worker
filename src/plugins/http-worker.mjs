@@ -455,6 +455,7 @@ export class CloudHttpWorker {
     const model = payload.model || this.defaultModel
     const ephemeral = payload.ephemeral === true
     const disableMcp = payload.disableMcp === true || payload.delegatedAuth?.disableMcp === true
+    const disableSkills = payload.disableSkills === true || payload.delegatedAuth?.disableSkills === true
     const vfsConfig = isPlainJsonObject(payload.vfsConfig) ? payload.vfsConfig : null
     const llmOptions = isPlainJsonObject(payload.llmOptions) ? payload.llmOptions : null
 
@@ -516,6 +517,7 @@ export class CloudHttpWorker {
           vfsBaseUrl: payload.delegatedAuth?.vfsBaseUrl,
           permissionMode: payload.permissionMode,
           disableMcp,
+          disableSkills,
           ephemeral,
           vfsConfig,
           mcpToolPrefix,
@@ -933,6 +935,7 @@ export class CloudHttpWorker {
     const permissionMode = typeof opts.permissionMode === 'string' ? opts.permissionMode.trim().toLowerCase() : ''
     const vfsBaseUrl = opts.vfsBaseUrl || this.vfsBaseUrl || ''
     const disableMcp = Boolean(opts.disableMcp)
+    const disableSkills = Boolean(opts.disableSkills)
     const ephemeral = Boolean(opts.ephemeral)
     const vfsConfigKey = opts.vfsConfig ? JSON.stringify(canonicalizeJson(opts.vfsConfig)) : ''
     const existing = this.#handles.get(sessionId)
@@ -946,6 +949,7 @@ export class CloudHttpWorker {
         && existing.permissionMode === permissionMode
         && existing.vfsBaseUrl === vfsBaseUrl
         && existing.disableMcp === disableMcp
+        && existing.disableSkills === disableSkills
         && existing.ephemeral === ephemeral
         && existing.vfsConfigKey === vfsConfigKey
       ) {
@@ -999,14 +1003,16 @@ export class CloudHttpWorker {
           onUiCommand: (evt) => turnUiCommandSink.current?.(evt),
         })
       }
-      registerReadOnlySkillTools(agentCtx, {
-        sessionId,
-        turnScopeRef: turnScope,
-        turnSkillsRef: turnSkills,
-        skillsBaseUrl: this.skillsBaseUrl,
-        internalSecret: this.internalSecret,
-        fetchImpl: this.fetchImpl,
-      })
+      if (!disableSkills) {
+        registerReadOnlySkillTools(agentCtx, {
+          sessionId,
+          turnScopeRef: turnScope,
+          turnSkillsRef: turnSkills,
+          skillsBaseUrl: this.skillsBaseUrl,
+          internalSecret: this.internalSecret,
+          fetchImpl: this.fetchImpl,
+        })
+      }
       registerWorkspaceVfsTools(agentCtx, {
         sessionId,
         turnScopeRef: turnScope,
@@ -1051,6 +1057,7 @@ export class CloudHttpWorker {
       permissionMode,
       vfsBaseUrl,
       disableMcp,
+      disableSkills,
       ephemeral,
       vfsConfigKey,
       lastActiveAt: Date.now(),

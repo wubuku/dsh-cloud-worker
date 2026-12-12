@@ -178,6 +178,7 @@ async function runWave({ workerBaseUrl, upstreamBaseUrl, concurrency, waveIdx, t
         model: 'stress-model',
         ephemeral: true,
         disableMcp: true,
+        disableSkills: true,
         permissionMode: 'strict_read_only',
         vfsConfig: {
           strictReadOnly: true,
@@ -275,6 +276,7 @@ async function main() {
     {
       const allLat = []
       let ok = 0; let failed = 0; let peakRss = 0
+      let heapAfterFirstWaveGcMb = null
       for (let w = 0; w < WAVES; w += 1) {
         const r = await runWave({
           workerBaseUrl,
@@ -285,8 +287,21 @@ async function main() {
           promptText: '[use-vfs] L2 high-concurrency batch step',
         })
         ok += r.ok; failed += r.failed; allLat.push(...r.latencies)
+        if (w === 0 && typeof globalThis.gc === 'function') {
+          globalThis.gc()
+          heapAfterFirstWaveGcMb = Number((process.memoryUsage().heapUsed / 1048576).toFixed(1))
+        }
         const m = await fetchMetrics(workerBaseUrl)
         peakRss = Math.max(peakRss, m.rssBytes)
+      }
+      let heapAfterFinalWaveGcMb = null
+      let heapGrowthAfterGcMb = null
+      if (typeof globalThis.gc === 'function') {
+        globalThis.gc()
+        heapAfterFinalWaveGcMb = Number((process.memoryUsage().heapUsed / 1048576).toFixed(1))
+        if (heapAfterFirstWaveGcMb !== null) {
+          heapGrowthAfterGcMb = Number((heapAfterFinalWaveGcMb - heapAfterFirstWaveGcMb).toFixed(1))
+        }
       }
       allLat.sort((a, b) => a - b)
       const after = await fetchMetrics(workerBaseUrl)
@@ -295,6 +310,7 @@ async function main() {
         waves: WAVES, ok, failed,
         p50Ms: percentile(allLat, 50), p95Ms: percentile(allLat, 95), p99Ms: percentile(allLat, 99),
         peakRssMb: Number((peakRss / 1048576).toFixed(1)),
+        ...(heapAfterFirstWaveGcMb !== null ? { heapAfterFirstWaveGcMb, heapAfterFinalWaveGcMb, heapGrowthAfterGcMb } : {}),
         elLagP99Ms: after.elLagP99Ms,
         leakedHandles: after.activeHandles,
         pass,

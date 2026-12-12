@@ -11,7 +11,7 @@
 | 方法与路径 | 鉴权 | 说明 |
 |---|---|---|
 | `GET /internal/v1/health` | 无（内网探活） | 返回 `200 { status: "UP", activeTurns, activeHandles, rssBytes, idleSinceMs }`；优雅排空期间返回 `503 { status: "DRAINING", ... }` |
-| `GET /internal/v1/metrics` | 无（内网抓取） | Prometheus 文本指标：`dsh_cloud_worker_active_turns`、`dsh_cloud_worker_active_handles`、`dsh_cloud_worker_rss_bytes`、`dsh_cloud_worker_heap_used_bytes`、`dsh_cloud_worker_draining` |
+| `GET /internal/v1/metrics` | 无（内网抓取） | Prometheus 文本指标：`dsh_cloud_worker_active_turns`、`dsh_cloud_worker_active_handles`、`dsh_cloud_worker_rss_bytes`、`dsh_cloud_worker_heap_used_bytes`、`dsh_cloud_worker_draining`、`dsh_cloud_worker_event_loop_lag_p50_ms`、`dsh_cloud_worker_event_loop_lag_p99_ms`、`dsh_cloud_worker_rejected_overload_total`、`dsh_cloud_worker_ephemeral_evictions_total`、`dsh_cloud_worker_llm_proxy_inflight`、`dsh_cloud_worker_vfs_calls_total` |
 | `POST /internal/v1/turns` | `X-Internal-Worker-Secret`（主/备双密钥 fail-closed） | 创建或恢复会话并执行一轮 Turn，响应 `application/x-ndjson` 流式帧 |
 | `POST /internal/v1/sessions/:id/cancel` | `X-Internal-Worker-Secret` + 推荐必填 `X-Tenant-Id` | 协作取消指定会话当前运行中的 Turn 并刷盘；携带 `X-Tenant-Id` 与会话归属租户不匹配时返回 `403 TENANT_MISMATCH` 且不中断会话（未传头暂保留兼容并输出 deprecation 日志，下一 minor 计划收紧为强必填） |
 
@@ -67,9 +67,19 @@
 }
 ```
 
-- `uiState`（可选 JSON 对象，≤ 8 KiB）：当前前端只读界面上下文快照（如路由、选中对象、当前面板）。Worker 会在进入流式响应前 fail-closed 校验类型与大小（非普通对象或超限返回 HTTP `400 INVALID_UI_STATE`），并以键排序后的规范化 JSON 包裹在 `<ui_state>...</ui_state>` 块中注入本轮用户消息（与 `workspaceTaskGuidance`、`availableSkills` 提醒并列）。
+- `ephemeral`（可选布尔，默认 `false`）：为 `true` 时启用纯内存瞬态会话（零持久化 HTTP 调用、零 3s 租约心跳），Turn 结束后立即驱逐句柄释放内存，适合高并发批处理/流水线单轮推理。
+- `disableMcp`（可选布尔，默认 `false`，也支持放在 `delegatedAuth.disableMcp`）：为 `true` 时跳过 MCP `tools/list` 与工具注册，仅保留所需只读 VFS / Skill 工具面。
+- `disableSkills`（可选布尔，默认 `false`，也支持放在 `delegatedAuth.disableSkills`）：为 `true` 时跳过 `load_skill` / `read_skill_resource` 注册，进一步精简批量只读推理的工具 Schema 体积。
+- `permissionMode`（可选字符串）：支持 `request_approval`、`READ_ONLY`（保留既有 7 工具兼容）与 `strict_read_only`（严格只读，仅注册 `vfs_ls`/`vfs_stat`/`vfs_read`/`vfs_glob`/`vfs_grep` 5 个工具）。
+- `vfsConfig`（可选普通 JSON 对象，非法返回 `400 INVALID_VFS_CONFIG`）：
+  - `strictReadOnly`（布尔）：等价于 `strict_read_only` 模式；
+  - `readableRoots`（字符串数组，兼容 `allowedRoots`）：按安全白名单（`/workspace`、`/session`、`/context`、`/skills`、`/skills/platform`、`/fork`）声明可读挂载根；
+  - `reminderMode`（`'standard'` | `'readonly_reasoning'` | `'none'`）：控制工作区系统提醒样式。
+- `llmOptions`（可选普通 JSON 对象，非法返回 `400 INVALID_LLM_OPTIONS`）：透传至 `cloud-proxy` 上游 OpenAI 兼容网关的推理参数，支持 `systemPrompt`、`temperature`、`topP`、`maxTokens`、`reasoningEffort`、`thinkingControl`、`responseFormat`、`applyResponseFormatWithTools`（默认有工具时不附带 `response_format`，在无工具收敛步自动附带）。
+- `budget`（可选对象）：除 `maxSteps`、`maxToolCalls`、`maxWallClockMs` 外，新增 `maxToolResultChars`（单次 VFS 输出截断上限）、`maxTotalToolResultChars`（整轮工具输出字符总上限）、`finalConvergenceOnBudgetExhausted`（默认 `false`；为 `true` 时在最终允许步或预算耗尽时注入 `<FINAL_ANSWER_REMINDER>`、剥离 `tools` 并附带 `response_format` 强制收敛输出）与 `convergencePrompt`。
+- `uiState`（可选 JSON 对象，≤ 8 KiB）：当前前端只读界面上下文快照（如路由、选中对象、当前面板）。Worker 会在进入流式响应前 fail-closed 校验类型与大小（非普通对象或超限返回 HTTP `400 INVALID_UI_STATE`），并以规范化自然语言环境上下文块注入本轮用户消息（与 `workspaceTaskGuidance`、`availableSkills` 提醒并列）。
 - `enableVideoProposalTool`（可选布尔）：是否在本会话中注册高成本视频确认提案工具 `propose_video_generation`，未传时回退环境变量 `ENABLE_VIDEO_PROPOSAL_TOOL`（默认 `false`，不注册）。
-- `delegatedAuth.mcpToolPrefix`（可选字符串）：覆盖本次 Turn 的 MCP 公开工具前缀（格式化为 `mcp__<prefix>__<rawName>`），未传时回退 `MCP_TOOL_PREFIX`（默认 `cloud`）。同会话切换前缀或 `enableVideoProposalTool` 时，Worker 自动驱逐并重建句柄防止工具集串味。
+- `delegatedAuth.mcpToolPrefix`（可选字符串）：覆盖本次 Turn 的 MCP 公开工具前缀（格式化为 `mcp__<prefix>__<rawName>`），未传时回退 `MCP_TOOL_PREFIX`（默认 `cloud`）。同会话切换前缀、`enableVideoProposalTool`、`permissionMode`、`vfsBaseUrl`、`disableMcp`、`ephemeral` 或 `vfsConfig` 时，Worker 自动驱逐并重建句柄防止工具集串味。
 
 ### 1.2 NDJSON 响应帧
 
@@ -86,7 +96,7 @@
 
 单次工具触发 Generative UI 侧带时的帧顺序约定：`tool_call` → `ui_command`*（0..8）→ `approval_required`? → `tool_result` → `turn_ended`（含 `proposals`）。
 
-错误 HTTP 状态码：`400`（缺 `tenantId` 或 `INVALID_UI_STATE`）、`401`（密钥不匹配）、`403`（`TENANT_MISMATCH`）、`409`（`SESSION_BUSY`）、`413`（超过 `MAX_BODY_BYTES` 1 MiB）、`503`（`WORKER_DRAINING`）。
+错误 HTTP 状态码：`400`（缺 `tenantId`、`INVALID_UI_STATE`、`INVALID_LLM_OPTIONS` 或 `INVALID_VFS_CONFIG`）、`401`（密钥不匹配）、`403`（`TENANT_MISMATCH`）、`409`（`SESSION_BUSY`）、`413`（超过 `MAX_BODY_BYTES` 1 MiB）、`503`（`WORKER_DRAINING` 或 `WORKER_OVERLOADED` 并附 `Retry-After: 1`，受 `MAX_CONCURRENT_TURNS`/`MAX_ACTIVE_HANDLES` 控制）。
 
 ---
 
